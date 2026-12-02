@@ -18,7 +18,9 @@ const scheduleRoutes  = require('./routes/schedule');
 const statusRoutes    = require('./routes/status');
 const busScheduleAdherenceRoutes = require('./routes/busScheduleAdherence');
 const busAdherenceRoutes         = require('./routes/busAdherence');
+const alertRoutes     = require('./routes/alerts');
 const scheduleLoader  = require('./jobs/scheduleLoader');
+const { initAlerts }  = require('./lib/alerts');
 
 const app = express();
 app.set('trust proxy', 1); // trust X-Real-IP from nginx for rate limiting
@@ -41,11 +43,13 @@ app.use('/api/bus/adherence', busAdherenceRoutes);
 app.use('/api/assistant', assistantRoutes);
 app.use('/api/schedule', scheduleRoutes);
 app.use('/api/status',  statusRoutes);
+app.use('/api/alerts',  alertRoutes);
 
 mongoose.connect(process.env.MONGODB_URI)
   .then(async () => {
     console.log('MongoDB connected');
     await ensureTtlIndexes();
+    await initAlerts().catch(err => console.error('[alerts] init failed:', err.message));
     startPolling();
     await scheduleLoader.init('rail');
     scheduleLoader.init('bus').catch(err => console.error('[server] Bus schedule loader failed:', err.message));

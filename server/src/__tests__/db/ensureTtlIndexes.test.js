@@ -204,4 +204,21 @@ describe('ensureOneTtl state machine', () => {
       if (origEnv !== undefined) process.env.SNAPSHOT_RETENTION_DAYS = origEnv;
     }
   });
+
+  test('alerts collection gets TTL on resolvedAt using ALERT_RETENTION_DAYS', async () => {
+    const origEnv = process.env.ALERT_RETENTION_DAYS;
+    process.env.ALERT_RETENTION_DAYS = '7';
+    try {
+      await _ensureTtlIndexes();
+      const indexes = await db.collection('alerts').listIndexes().toArray();
+      const idx = indexes.find(i => i.key?.resolvedAt === 1);
+      expect(idx).toBeDefined();
+      expect(idx.expireAfterSeconds).toBe(7 * 86400);
+      // Snapshot retention is not applied to alerts
+      expect(indexes.find(i => i.key?.snapshotAt === 1)).toBeUndefined();
+    } finally {
+      if (origEnv === undefined) delete process.env.ALERT_RETENTION_DAYS;
+      else process.env.ALERT_RETENTION_DAYS = origEnv;
+    }
+  });
 });

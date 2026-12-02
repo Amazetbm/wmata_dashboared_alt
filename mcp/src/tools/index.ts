@@ -7,6 +7,7 @@ import { registerLiveTrains } from './live_trains.js';
 import { registerBusPositions } from './bus_positions.js';
 import { registerScheduleAdherence } from './schedule_adherence.js';
 import { registerBusScheduleAdherence } from './bus_schedule_adherence.js';
+import { registerActiveAlerts } from './active_alerts.js';
 
 export function registerAllTools(server: McpServer): void {
   registerNextArrivals(server);
@@ -17,4 +18,5 @@ export function registerAllTools(server: McpServer): void {
   registerBusPositions(server);
   registerScheduleAdherence(server);
   registerBusScheduleAdherence(server);
+  registerActiveAlerts(server);
 }

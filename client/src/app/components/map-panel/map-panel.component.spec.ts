@@ -92,6 +92,24 @@ describe('MapPanelComponent', () => {
     expect(panToStationSpy).toHaveBeenCalledWith('A01');
   });
 
+  it('panToStation before map data loads queues a pending rail action', () => {
+    (component as any).cachedData = null;
+    component.panToStation('A01');
+    expect(mapCommandService.drainPendingRailAction()).toEqual({ action: 'focus_station', target: 'A01' });
+  });
+
+  it('applies a pending rail action once map data is available', () => {
+    const selectLineSpy = vi.spyOn(component, 'selectLine').mockImplementation(() => {});
+    const panSpy = vi.spyOn(component, 'panToStation').mockImplementation(() => {});
+    mapCommandService.setPendingRailAction({ action: 'focus_line', target: 'SV' });
+    (component as any).applyPendingRailAction();
+    expect(selectLineSpy).toHaveBeenCalledWith('SV');
+    mapCommandService.setPendingRailAction({ action: 'focus_station', target: 'C05' });
+    (component as any).applyPendingRailAction();
+    expect(panSpy).toHaveBeenCalledWith('C05');
+    expect(mapCommandService.drainPendingRailAction()).toBeNull();
+  });
+
   it('rebuildScheduleDelay calls circleMarker for trains with scheduleDelay', () => {
     const circleMarkerSpy = vi.spyOn(L, 'circleMarker');
 

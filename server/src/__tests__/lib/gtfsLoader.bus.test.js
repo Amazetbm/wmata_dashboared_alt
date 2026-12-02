@@ -18,7 +18,7 @@ const BUS_TEST_OPTS = { minRoutes: 2, minStopTimeCount: 5 };
 const load = (opts = {}) => loadGtfsStatic({ ...BUS_TEST_OPTS, ...opts });
 
 const FEED_INFO = `feed_publisher_name,feed_publisher_url,feed_lang,feed_start_date,feed_end_date
-WMATA,http://www.wmata.com,en,20261101,20261130
+WMATA,http://www.wmata.com,en,20261101,20991231
 `;
 
 const AGENCY = `agency_id,agency_name,agency_url,agency_timezone,agency_lang

@@ -9,6 +9,7 @@ const { getScheduleAdherence } = require('./toolHandlers/getScheduleAdherence');
 const { getBusIncidents }      = require('./toolHandlers/getBusIncidents');
 const { getBusPositions }          = require('./toolHandlers/getBusPositions');
 const { getBusScheduleAdherence }  = require('./toolHandlers/getBusScheduleAdherence');
+const { getAlertsTool }            = require('./toolHandlers/getAlerts');
 
 const LINE_ENUM = { type: 'string', enum: ['RD', 'BL', 'OR', 'GR', 'YL', 'SV'] };
 
@@ -145,6 +146,19 @@ const TOOL_DEFINITIONS = [
       required: ['mode'],
     },
     handler: getBusScheduleAdherence,
+  },
+  {
+    name: 'get_alerts',
+    description: 'Get dashboard alerts: problems the system has detected and confirmed over several 30 s cycles (e.g. a stale data feed). status=open (default) lists what is wrong right now; status=resolved lists recently cleared ones. Each alert has severity (info/warning/critical), mode (rail/bus/system), scope {kind, id} (line, route, station, or system), title, message, and ageMin. Returns at most 25, newest first. Returns enabled:false when alerting is turned off.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        status:   { type: 'string', enum: ['open', 'resolved'], description: 'open (default) or resolved' },
+        mode:     { type: 'string', enum: ['rail', 'bus', 'system'], description: 'Optional mode filter' },
+        severity: { type: 'string', enum: ['info', 'warning', 'critical'], description: 'Optional exact severity filter' },
+      },
+    },
+    handler: getAlertsTool,
   },
   {
     name: 'show_on_map',

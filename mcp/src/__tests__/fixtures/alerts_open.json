@@ -1,0 +1,43 @@
+{
+  "alerts": [
+    {
+      "_id": "6750a1b2c3d4e5f6a7b8c9d0",
+      "type": "system.feed_stale",
+      "mode": "system",
+      "scope": { "kind": "system", "id": "busTripUpdates" },
+      "severity": "warning",
+      "peakSeverity": "warning",
+      "status": "open",
+      "title": "Bus trip updates (GTFS-RT) feed is stale",
+      "message": "No fresh bus trip updates (gtfs-rt) data for 6 min (threshold 180s).",
+      "details": { "feed": "busTripUpdates", "ageSec": 372, "thresholdSec": 180, "lastDataAt": "2026-12-02T14:54:00.000Z" },
+      "ruleId": "system.feed_stale",
+      "firstSeenAt": "2026-12-02T14:58:00.000Z",
+      "lastSeenAt": "2026-12-02T15:00:00.000Z",
+      "resolvedAt": null,
+      "count": 5,
+      "dedupeKey": "system.feed_stale:system:busTripUpdates"
+    },
+    {
+      "_id": "6750a1b2c3d4e5f6a7b8c9d1",
+      "type": "system.feed_stale",
+      "mode": "system",
+      "scope": { "kind": "system", "id": "trainPositions" },
+      "severity": "warning",
+      "peakSeverity": "warning",
+      "status": "open",
+      "title": "Train positions feed is stale",
+      "message": "No fresh train positions data for 20 min (threshold 180s).",
+      "details": { "feed": "trainPositions", "ageSec": 1200, "thresholdSec": 180, "lastDataAt": "2026-12-02T14:40:00.000Z" },
+      "ruleId": "system.feed_stale",
+      "firstSeenAt": "2026-12-02T14:44:00.000Z",
+      "lastSeenAt": "2026-12-02T15:00:00.000Z",
+      "resolvedAt": null,
+      "count": 33,
+      "dedupeKey": "system.feed_stale:system:trainPositions"
+    }
+  ],
+  "page": 1,
+  "limit": 50,
+  "total": 2
+}

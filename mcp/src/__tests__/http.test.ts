@@ -230,17 +230,18 @@ describe('MCP protocol round-trip', () => {
     expect(body.result?.serverInfo?.name).toBe('wmata-dashboard');
   });
 
-  it('tools/list returns exactly 7 tools', async () => {
+  it('tools/list returns exactly 9 tools', async () => {
     const res = await post('/mcp', rpc('tools/list', {}, 2), authHeaders);
 
     expect(res.status).toBe(200);
     const body = res.json() as { result?: { tools: { name: string }[] } };
     const tools = body.result?.tools ?? [];
-    expect(tools).toHaveLength(8);
+    expect(tools).toHaveLength(9);
 
     const names = tools.map((t: { name: string }) => t.name).sort();
     expect(names).toEqual([
       'accessibility_status',
+      'active_alerts',
       'bus_positions',
       'bus_schedule_adherence',
       'line_status',

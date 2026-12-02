@@ -9,5 +9,15 @@
       Ask Dashboard
     </button>
   }
+  @if (alertCount() > 0) {
+    <button
+      class="alerts-btn"
+      [class]="'alerts-btn sev-' + alertSeverity()"
+      [class.active]="alertsOpen()"
+      [attr.aria-label]="alertCount() + ' open alerts'"
+      (click)="toggleAlerts()">
+      Alerts <span class="alerts-count">{{ alertCount() }}</span>
+    </button>
+  }
   <div class="subtitle">Live data auto-refreshes every 30 s</div>
 </header>

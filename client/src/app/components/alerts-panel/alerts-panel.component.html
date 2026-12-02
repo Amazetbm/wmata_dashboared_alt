@@ -1,0 +1,87 @@
+@if (panelOpen()) {
+  <div class="panel-backdrop" (click)="close()"></div>
+  <aside class="alerts-panel" role="dialog" aria-label="Alerts">
+    <div class="panel-header">
+      <h2>Alerts</h2>
+      <button class="close-btn" (click)="close()" aria-label="Close alerts">✕</button>
+    </div>
+
+    <div class="controls">
+      <div class="tabs" role="tablist">
+        <button role="tab" class="tab" [class.active]="tab() === 'open'" [attr.aria-selected]="tab() === 'open'"
+                (click)="setTab('open')">Open</button>
+        <button role="tab" class="tab" [class.active]="tab() === 'recent'" [attr.aria-selected]="tab() === 'recent'"
+                (click)="setTab('recent')">Recent</button>
+      </div>
+
+      <div class="filters">
+        <div class="mode-chips">
+          @for (m of modes; track m) {
+            <button class="chip" [class.active]="modeFilter() === m" [attr.data-mode]="m" (click)="setMode(m)">
+              {{ m === 'all' ? 'All' : m[0].toUpperCase() + m.slice(1) }}
+            </button>
+          }
+        </div>
+        <select class="severity-select" aria-label="Severity" [value]="severityFilter()" (change)="onSeverityChange($event)">
+          <option value="">Any severity</option>
+          @for (s of severities; track s) {
+            <option [value]="s">{{ s }}</option>
+          }
+        </select>
+      </div>
+    </div>
+
+    <div class="alert-list">
+      @if (error()) {
+        <div class="state error">{{ error() }}</div>
+      } @else if (loading() && alerts().length === 0) {
+        <div class="state loading">Loading alerts…</div>
+      } @else if (alerts().length === 0) {
+        <div class="state empty">
+          {{ tab() === 'open' ? 'No open alerts.' : 'No alerts resolved in the last 24 hours.' }}
+        </div>
+      } @else {
+        @for (a of alerts(); track a._id) {
+          <div class="alert-row" [class.expanded]="isExpanded(a._id)" [attr.data-severity]="a.severity">
+            <button class="alert-summary" (click)="toggle(a._id)" [attr.aria-expanded]="isExpanded(a._id)">
+              <span class="sev-dot" [attr.title]="a.severity"></span>
+              <span class="alert-main">
+                <span class="alert-title">{{ a.title }}</span>
+                <span class="alert-meta">
+                  <span class="mode-tag">{{ a.mode }}</span>
+                  <span class="scope">{{ scopeLabel(a) }}</span>
+                  <span class="age">
+                    @if (a.status === 'open') { {{ ageLabel(a.firstSeenAt) }} }
+                    @else { resolved {{ ageLabel(a.resolvedAt) }} ago }
+                  </span>
+                </span>
+              </span>
+            </button>
+
+            @if (isExpanded(a._id)) {
+              <div class="alert-details">
+                @if (a.message) { <p class="message">{{ a.message }}</p> }
+                <dl>
+                  <dt>Severity</dt><dd>{{ a.severity }}@if (a.peakSeverity && a.peakSeverity !== a.severity) { (peak {{ a.peakSeverity }}) }</dd>
+                  <dt>First seen</dt><dd>{{ formatTime(a.firstSeenAt) }}</dd>
+                  <dt>Last seen</dt><dd>{{ formatTime(a.lastSeenAt) }}</dd>
+                  @if (a.resolvedAt) { <dt>Resolved</dt><dd>{{ formatTime(a.resolvedAt) }}</dd> }
+                  <dt>Cycles</dt><dd>{{ a.count }}</dd>
+                  @for (d of detailEntries(a); track d.key) {
+                    <dt>{{ d.key }}</dt><dd>{{ d.value }}</dd>
+                  }
+                </dl>
+                @if (canFocus(a)) {
+                  <button class="focus-btn" (click)="focusOnMap(a, $event)">Show on map</button>
+                }
+              </div>
+            }
+          </div>
+        }
+        @if (total() > alerts().length) {
+          <div class="state more">Showing {{ alerts().length }} of {{ total() }}</div>
+        }
+      }
+    </div>
+  </aside>
+}
