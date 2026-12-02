@@ -125,4 +125,28 @@ export class WmataService {
   getBusScheduleRoutes(): Observable<any> {
     return this.http.get(`${this.base}/schedule/bus/routes`);
   }
+
+  getAlerts(filters: {
+    status?: 'open' | 'resolved';
+    mode?: string;
+    severity?: string;
+    from?: string;
+    to?: string;
+    page?: number;
+    limit?: number;
+  } = {}): Observable<any> {
+    let params = new HttpParams();
+    for (const [key, value] of Object.entries(filters)) {
+      if (value !== undefined && value !== null && value !== '') params = params.set(key, String(value));
+    }
+    return this.http.get(`${this.base}/alerts`, { params });
+  }
+
+  getAlertSummary(): Observable<any> {
+    return this.http.get(`${this.base}/alerts/summary`);
+  }
+
+  getAlert(id: string): Observable<any> {
+    return this.http.get(`${this.base}/alerts/${encodeURIComponent(id)}`);
+  }
 }

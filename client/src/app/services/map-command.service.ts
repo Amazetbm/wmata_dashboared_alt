@@ -17,6 +17,7 @@ export type MapAction =
 export class MapCommandService {
   private readonly commands$ = new Subject<MapAction>();
   private pendingBusAction: MapAction | null = null;
+  private pendingRailAction: MapAction | null = null;
 
   readonly stream$ = this.commands$.asObservable();
 
@@ -31,6 +32,17 @@ export class MapCommandService {
   drainPendingBusAction(): MapAction | null {
     const action = this.pendingBusAction;
     this.pendingBusAction = null;
+    return action;
+  }
+
+  /** Holds a focus_line / focus_station issued while the rail map isn't mounted or loaded yet. */
+  setPendingRailAction(action: MapAction): void {
+    this.pendingRailAction = action;
+  }
+
+  drainPendingRailAction(): MapAction | null {
+    const action = this.pendingRailAction;
+    this.pendingRailAction = null;
     return action;
   }
 }

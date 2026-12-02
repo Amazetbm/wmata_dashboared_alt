@@ -21,6 +21,8 @@ const { decodeVehiclePositions } = require('../lib/gtfsRt');
 const { decodeTripUpdates, decodeBusTripUpdates } = require('../lib/gtfsRt/tripUpdateDecoder');
 const { classifyDelay, classifyScheduleDelay3 } = require('../lib/tripUpdateEnricher');
 const { parseGtfsTime, gtfsToUtc } = require('../lib/gtfsStatic/timeUtils');
+const { feedHealth } = require('../lib/alerts/feedHealth');
+const { runAlertCycle } = require('../lib/alerts');
 
 const GTFS_RAIL_ENABLED = process.env.GTFS_RAIL_OCCUPANCY === 'true';
 const GTFS_BUS_ENABLED  = process.env.GTFS_BUS_OCCUPANCY  === 'true';
@@ -29,6 +31,16 @@ const GTFS_BUS_TRIP_UPDATES_ENABLED = process.env.GTFS_BUS_TRIP_UPDATES === 'tru
 // Keep old name for any internal references below
 const GTFS_ENABLED = GTFS_RAIL_ENABLED;
 const POLLER_ENABLED = process.env.POLLER_ENABLED !== 'false';
+
+// Feature flags as seen by the alert engine (which feeds are fetched, which schedules are loaded)
+const ALERT_FLAGS = {
+  railVehiclePositions: GTFS_RAIL_ENABLED,
+  busVehiclePositions:  GTFS_BUS_ENABLED,
+  railTripUpdates:      GTFS_TRIP_UPDATES_ENABLED,
+  busTripUpdates:       GTFS_BUS_TRIP_UPDATES_ENABLED,
+  railSchedule:         process.env.GTFS_RAIL_SCHEDULE === 'true',
+  busSchedule:          process.env.GTFS_BUS_SCHEDULE  === 'true',
+};
 
 // Bus schedule adherence thresholds (WMATA official: 2 min early to 7 min late)
 const BUS_SCHEDULE_EARLY_SEC  = parseInt(process.env.BUS_SCHEDULE_EARLY_SEC  ?? '120', 10);
@@ -635,6 +647,7 @@ async function fetchAndStore() {
     if (trainRes.status === 'fulfilled') {
       trainPositions = trainRes.value.data.TrainPositions || [];
       snapshotCache.set('trainPositions', trainPositions);
+      feedHealth.record('trainPositions', { fetchedAt: snapshotAt });
       const trains = trainPositions.map(t => ({ ...t, snapshotAt }));
       if (trains.length) await TrainPosition.insertMany(trains);
     } else {
@@ -672,6 +685,7 @@ async function fetchAndStore() {
     if (GTFS_RAIL_ENABLED && gtfsRes?.status === 'fulfilled') {
       try {
         const { feedTimestamp, vehicles, tripMap } = decodeVehiclePositions(gtfsRes.value.data);
+        feedHealth.record('railVehiclePositions', { fetchedAt: snapshotAt, feedTimestamp });
 
         // Build tripId → TrainId bridge from the VP feed (100% TrainId coverage)
         for (const [vehicleId, tripId] of tripMap.entries()) {
@@ -703,6 +717,7 @@ async function fetchAndStore() {
     if (GTFS_BUS_ENABLED && gtfsBusRes?.status === 'fulfilled') {
       try {
         const { feedTimestamp, vehicles } = decodeVehiclePositions(gtfsBusRes.value.data);
+        feedHealth.record('busVehiclePositions', { fetchedAt: snapshotAt, feedTimestamp });
         const hasUsefulData = vehicles.some(v => v.occupancyStatus != null
           && v.occupancyStatus !== 0 && v.occupancyStatus !== 7);
         if (hasUsefulData) {
@@ -729,6 +744,7 @@ async function fetchAndStore() {
       try {
         const { feedTimestamp: tuFeedTs, feedTimestampSec, trips: rawTrips } =
           decodeTripUpdates(gtfsTripUpdatesRes.value.data);
+        feedHealth.record('railTripUpdates', { fetchedAt: snapshotAt, feedTimestamp: tuFeedTs });
 
         // VP join: fill trainId from tripToTrainMap (built from rail VP feed)
         // For unjoined trips, fall back to vehicleId if it looks like a TrainId (digits only)
@@ -827,6 +843,7 @@ async function fetchAndStore() {
       try {
         const { feedTimestamp: busTuFeedTs, feedTimestampSec: busFeedTsSec, trips: busRawTrips } =
           decodeBusTripUpdates(gtfsBusTripUpdatesRes.value.data);
+        feedHealth.record('busTripUpdates', { fetchedAt: snapshotAt, feedTimestamp: busTuFeedTs });
 
         const busVersions = await GtfsVersion.find(
           { status: { $in: ['active', 'previous'] }, mode: 'bus' },
@@ -965,6 +982,13 @@ async function fetchAndStore() {
       } catch (err) {
         console.error('Adherence computation error:', err.message);
       }
+    }
+
+    // Alert engine — isolated so an alert failure never affects polling
+    try {
+      await runAlertCycle({ now: new Date(), snapshotAt, flags: ALERT_FLAGS, data: { trainPositions } });
+    } catch (err) {
+      console.error('[alerts] evaluation error:', err.message);
     }
 
     console.log(`[${snapshotAt.toISOString()}] Snapshot stored`);

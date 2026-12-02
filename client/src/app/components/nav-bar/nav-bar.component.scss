@@ -72,6 +72,47 @@
   }
 }
 
+.alerts-btn {
+  --sev: #89b4fa;
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  font-size: 13px;
+  font-weight: 600;
+  color: var(--sev);
+  background: color-mix(in srgb, var(--sev) 10%, transparent);
+  border: 1px solid color-mix(in srgb, var(--sev) 35%, transparent);
+  border-radius: 6px;
+  padding: 5px 10px 5px 14px;
+  cursor: pointer;
+  letter-spacing: 0.3px;
+  transition: background 0.15s, border-color 0.15s;
+
+  &.sev-info     { --sev: #89b4fa; }
+  &.sev-warning  { --sev: #fab387; }
+  &.sev-critical { --sev: #f38ba8; }
+
+  &:hover { border-color: var(--sev); }
+
+  &.active {
+    background: var(--sev);
+    border-color: var(--sev);
+    color: #1e1e2e;
+
+    .alerts-count { background: #1e1e2e; color: var(--sev); }
+  }
+}
+
+.alerts-count {
+  min-width: 20px;
+  padding: 1px 6px;
+  border-radius: 10px;
+  background: var(--sev);
+  color: #1e1e2e;
+  font-size: 12px;
+  text-align: center;
+}
+
 .subtitle {
   font-size: 12px;
   color: #6c7086;

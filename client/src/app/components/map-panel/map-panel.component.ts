@@ -79,6 +79,13 @@ export class MapPanelComponent implements AfterViewInit, OnDestroy {
       });
   }
 
+  /** Apply a focus command issued before this map mounted (e.g. from the alerts panel on /bus). */
+  private applyPendingRailAction(): void {
+    const pending = this.mapCommandService.drainPendingRailAction();
+    if (pending?.action === 'focus_line')    this.selectLine(pending.target);
+    if (pending?.action === 'focus_station') this.panToStation(pending.target);
+  }
+
   ngOnDestroy(): void {
     if (this.refreshTimer) clearInterval(this.refreshTimer);
     if (this.map) this.map.remove();
@@ -130,6 +137,7 @@ export class MapPanelComponent implements AfterViewInit, OnDestroy {
         this.error = '';
         this.trainCount = data.trains?.length ?? 0;
         this.rebuildAll();
+        this.applyPendingRailAction();
       },
       error: (err) => {
         this.loading = false;
@@ -162,7 +170,12 @@ export class MapPanelComponent implements AfterViewInit, OnDestroy {
   }
 
   panToStation(stationCode: string): void {
-    if (!this.cachedData?.stations || !this.map) return;
+    if (!this.cachedData?.stations) {
+      // Map data not loaded yet — apply once fetchAndRender completes
+      this.mapCommandService.setPendingRailAction({ action: 'focus_station', target: stationCode });
+      return;
+    }
+    if (!this.map) return;
     const station = (this.cachedData.stations as any[]).find(
       s => s.code === stationCode.toUpperCase()
     );

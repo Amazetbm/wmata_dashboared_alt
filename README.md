@@ -17,6 +17,8 @@ Two top-level views are served as separate Angular routes, accessible from the p
 
 An **Ask the Dashboard** button in the nav bar opens the AI assistant panel (see below). The button is hidden automatically when the assistant is not configured.
 
+An **Alerts** badge appears next to it whenever alerts are open, showing the count and colored by the highest open severity. Clicking it opens the Alerts panel (see [Alerts](#alerts)). The badge is hidden when nothing is open or alerting is disabled.
+
 ---
 
 ### Rail Dashboard (`/rail`)
@@ -85,7 +87,7 @@ A slide-out chat panel that lets operators ask plain-English questions about liv
 
 **How it works**
 1. The backend runs an agentic tool-calling loop (up to 5 iterations) against your configured LLM provider.
-2. The LLM selects from 7 read-only data tools to answer each question; tool calls run in parallel.
+2. The LLM selects from 10 read-only data tools to answer each question; tool calls run in parallel.
 3. The final answer is returned as rendered markdown in the panel.
 4. If the answer references a specific line, station, or bus route the map is updated automatically — no manual navigation required.
 
@@ -100,6 +102,9 @@ A slide-out chat panel that lets operators ask plain-English questions about liv
 | `get_elevator_outages` | Live outages or historical outage records with ADA-concern flagging |
 | `get_schedule_adherence` | Live, point-in-time snapshot, or multi-day historical summary |
 | `get_bus_incidents` | Historical bus incident aggregates by route |
+| `get_bus_positions` | Live bus positions — fleet summary or per-route vehicles |
+| `get_bus_schedule_adherence` | Live or historical Metrobus schedule adherence (GTFS-RT) |
+| `get_alerts` | Open or recently resolved dashboard alerts, filterable by mode and severity — used for "anything wrong right now?" |
 
 **Map integration**
 
@@ -136,7 +141,7 @@ Set `ASSISTANT_ENABLED=false` to disable the feature without removing the enviro
 
 A [Model Context Protocol](https://modelcontextprotocol.io) server exposing live WMATA data as tools for AI clients (Claude Code, Claude Desktop, MCP Inspector). Accessible at `/mcp` via the nginx reverse proxy.
 
-**Seven tools:**
+**Nine tools:**
 
 | Tool | What it does |
 |---|---|
@@ -147,6 +152,8 @@ A [Model Context Protocol](https://modelcontextprotocol.io) server exposing live
 | `live_trains` | Current train positions with station-relative location, destination, and `scheduleDelay` (seconds late/early, null if GTFS-RT disabled) |
 | `bus_positions` | Current bus positions — route summary or filtered list with coordinates and deviation |
 | `schedule_adherence` | Live GTFS-RT schedule adherence: on-time %, per-line breakdown, top 10 most-delayed trains. Requires `GTFS_RAIL_SCHEDULE=true` and `GTFS_RAIL_TRIP_UPDATES=true` |
+| `bus_schedule_adherence` | Live Metrobus schedule adherence (GTFS-RT): on-time %, per-route breakdown. Requires `GTFS_BUS_TRIP_UPDATES=true` |
+| `active_alerts` | Open dashboard alerts (severity, mode, scope, title, age). Requires `ALERTS_ENABLED=true` |
 
 **Security:** Every request requires `Authorization: Bearer <MCP_AUTH_TOKEN>`. The server refuses to start in HTTP mode without a token.
 
@@ -170,6 +177,42 @@ claude mcp add --transport http wmata http://localhost:4200/mcp \
 ### Background Poller
 
 Every 30 seconds the server fetches rail incidents, train positions, elevator outages, bus positions, and bus incidents from the WMATA API and persists each as a timestamped snapshot in MongoDB. Schedule adherence is computed from live train positions each cycle and stored with pre-aggregated per-line summaries.
+
+---
+
+### Alerts
+
+Turns conditions the poller already sees into alerts that open, update and resolve, appear in the dashboard, and optionally notify Slack or a webhook. Enable with `ALERTS_ENABLED=true` (off by default).
+
+**Engine** (`server/src/lib/alerts/engine.js`) — runs at the end of every poller cycle inside its own `try/catch`, so an alert failure never affects polling. Rules are plain functions `(context) => findings[]`; each finding is `{ dedupeKey?, type, mode, scope, severity, title, message, details }`. The default `dedupeKey` is `type:scope.kind:scope.id`.
+
+- **Hysteresis** — an alert opens only after its condition is seen in `openAfter` consecutive evaluations (default 2) and resolves only after `resolveAfter` consecutive clear evaluations (default 3). A single clear cycle breaks a pending streak.
+- **Updates** — while open, every cycle updates `lastSeenAt`, `count`, `severity`, `message` and `details`. Severity can escalate (notifies) or de-escalate (silent); `peakSeverity` remembers the highest.
+- **One open alert per `dedupeKey`** — enforced by a partial unique index in MongoDB, so even concurrent writers can't create duplicates.
+- **Suppression** — a rule can declare `requires: ['railFeedFresh', 'railScheduleHealthy', …]`. If a required health check fails, the rule isn't evaluated and its open alerts stay exactly as they are (not resolved). Available checks: `railFeedFresh`, `busFeedFresh`, `railTripUpdatesFresh`, `busTripUpdatesFresh`, `railScheduleHealthy`, `busScheduleHealthy`.
+- **Isolation** — a rule that throws is logged and treated as suppressed for that cycle; other rules still run. Overlapping cycles are skipped.
+- **Restart safety** — hysteresis counters live in memory; open alerts are re-read from MongoDB on startup and every cycle, so a restart updates existing alerts instead of reopening them.
+- **Retention** — resolved alerts expire after `ALERT_RETENTION_DAYS` (TTL on `resolvedAt`); open alerts never expire.
+
+**Rules so far**
+
+| Rule | Severity | Condition |
+|---|---|---|
+| `system.feed_stale` | warning | One alert per enabled feed (legacy train positions, rail/bus GTFS-RT trip updates, rail/bus GTFS-RT vehicle positions) whose latest data is older than `ALERT_FEED_STALE_SEC` (default 180 s), during service hours only (5 AM – 1 AM ET, DST-safe). Uses the feed header timestamp when available. |
+
+Rail rules (Step 2) and bus rules (Step 3) plug into the same engine via `server/src/lib/alerts/rules/index.js`.
+
+**Notifications** (`server/src/lib/alerts/notify.js`) — on open, escalate and resolve:
+
+- `ALERTS_SLACK_WEBHOOK_URL` — Slack incoming-webhook message with event, severity, title, scope, short message and a dashboard link (`ALERTS_DASHBOARD_URL`).
+- `ALERTS_WEBHOOK_URL` — generic JSON `POST` of `{ event, alert }`.
+- Only alerts at or above `ALERTS_NOTIFY_MIN_SEVERITY` (default `warning`) notify; resolves are judged by the alert's peak severity.
+- Fire-and-forget with up to 3 attempts (1 s, 2 s backoff + jitter); failures are logged once per alert and channel.
+- **Batching** — a rule may declare a `batchKey`; its events are collected for `ALERTS_BATCH_WINDOW_SEC` (default 60) and sent as one digest (`{ event: 'digest', batchKey, items }` for the webhook).
+
+**Dashboard** — the nav-bar badge polls `/api/alerts/summary` every 30 s. The Alerts slide-out has **Open** and **Recent** (resolved in the last 24 h) tabs, rail/bus/system and severity filters, the age of each alert, and expandable details. Line, station and route alerts have a **Show on map** button that switches to `/rail` or `/bus` as needed and focuses the map.
+
+**Assistant & MCP** — the assistant's `get_alerts` tool and the MCP `active_alerts` tool both read the same data (`/api/alerts`), so "anything wrong right now?" is answered from open alerts first.
 
 ---
 
@@ -302,6 +345,21 @@ MCP_TRANSPORT=stdio node dist/index.js
 | Variable | Description | Default |
 |---|---|---|
 | `SNAPSHOT_RETENTION_DAYS` | Days to retain rail incidents, train positions, adherence snapshots, and elevator outage records. Change requires server restart. | `90` |
+
+### Alerts (optional)
+
+See [Alerts](#alerts) for how the engine works.
+
+| Variable | Description | Default |
+|---|---|---|
+| `ALERTS_ENABLED` | Set to `true` to run the alert engine after each poller cycle. When off, `/api/alerts*` returns 503 and the badge is hidden. | `false` |
+| `ALERT_FEED_STALE_SEC` | Age (seconds) after which a feed counts as stale for `system.feed_stale` and the `*FeedFresh` health checks | `180` |
+| `ALERT_RETENTION_DAYS` | Days to keep resolved alerts (TTL on `resolvedAt`). Open alerts never expire. | `90` |
+| `ALERTS_SLACK_WEBHOOK_URL` | Slack incoming-webhook URL for open / escalate / resolve messages | — |
+| `ALERTS_WEBHOOK_URL` | Generic webhook; receives a JSON `POST` of `{ event, alert }` | — |
+| `ALERTS_NOTIFY_MIN_SEVERITY` | Lowest severity that notifies: `info`, `warning` or `critical` | `warning` |
+| `ALERTS_DASHBOARD_URL` | Dashboard link included in Slack messages | — |
+| `ALERTS_BATCH_WINDOW_SEC` | Digest window for rules that declare a `batchKey`; `0` sends immediately | `60` |
 
 ### GTFS-RT Occupancy (optional)
 
@@ -538,6 +596,16 @@ Each 30-second snapshot stores per-train detail plus pre-aggregated network and 
 | GET | `/api/bus/positions?route_id=` | Latest snapshot: filtered bus list (up to 50) with route_id, or top-20 route summary without |
 | GET | `/api/bus/history/positions?from=&to=` | Historical bus position snapshots (max 5000) |
 | GET | `/api/bus/history/incidents?from=&to=` | Historical bus incident snapshots (max 5000) |
+
+### Alerts
+
+All return 503 when `ALERTS_ENABLED` is off.
+
+| Method | Path | Description |
+|---|---|---|
+| GET | `/api/alerts?status=open\|resolved&mode=rail\|bus\|system&severity=&from=&to=&page=&limit=` | Alerts, newest first, paginated (`limit` default 50, max 200) → `{ alerts, page, limit, total }`. `from`/`to` match alerts active at any point in the range. |
+| GET | `/api/alerts/summary` | Open counts → `{ asOf, total, highestSeverity, byMode: { rail\|bus\|system: { info, warning, critical, total } } }` |
+| GET | `/api/alerts/:id` | One alert (400 bad id, 404 unknown) |
 
 ### Assistant
 
