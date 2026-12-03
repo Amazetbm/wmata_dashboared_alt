@@ -49,23 +49,59 @@ function deriveWmataCode(stopId) {
   return '';
 }
 
+const DEFAULT_BUS_MIN_STOP_TIMES = 600_000;
+const ACTIVATION_TZ = 'America/New_York';
+
+/**
+ * Bus stop_times validation threshold from GTFS_BUS_MIN_STOP_TIMES.
+ * Missing → default; invalid (non-integer or ≤ 0) → warn and default.
+ *
+ * @param {object} [env=process.env]
+ * @returns {number}
+ */
+function getBusMinStopTimes(env = process.env) {
+  const raw = env.GTFS_BUS_MIN_STOP_TIMES;
+  if (raw == null || raw === '') return DEFAULT_BUS_MIN_STOP_TIMES;
+  const n = Number(raw);
+  if (!Number.isInteger(n) || n <= 0) {
+    console.warn(`[gtfs-static] Invalid GTFS_BUS_MIN_STOP_TIMES=${JSON.stringify(raw)} — using ${DEFAULT_BUS_MIN_STOP_TIMES}`);
+    return DEFAULT_BUS_MIN_STOP_TIMES;
+  }
+  return n;
+}
+
+/**
+ * Activation instant for a feed: feed_start_date at 00:00 America/New_York.
+ *
+ * @param {string} feedDate  "YYYYMMDD"
+ * @returns {Date}
+ */
+function computeActivateAt(feedDate) {
+  return DateTime.fromFormat(feedDate, 'yyyyMMdd', { zone: ACTIVATION_TZ }).startOf('day').toJSDate();
+}
+
 /**
  * Validate that the newly-loaded feed has enough data before activating it.
  * Throws if any check fails — the version stays in 'loading' status.
+ *
+ * Bus only: when the sole failure is "feed starts in the future", returns
+ * `{ startsInFuture: true }` instead of throwing so the caller can keep it as pending.
  *
  * @param {mongoose.Types.ObjectId} versionId
  * @param {object} [opts]
  * @param {string} [opts.mode]            'rail' or 'bus'
  * @param {number} [opts.minStations=95]  minimum number of distinct station codes required (rail only)
  * @param {number} [opts.minRoutes=100]   minimum bus routes (bus only); default 100
- * @param {number} [opts.minStopTimeCount=600000]  minimum bus stop_times (bus only); default 600000
+ * @param {number} [opts.minStopTimeCount] minimum bus stop_times (bus only); default GTFS_BUS_MIN_STOP_TIMES or 600000
+ * @param {Date}   [opts.now]             injected clock (bus date checks)
+ * @returns {Promise<{startsInFuture?: boolean}>}
  */
 async function validateBeforeActivation(versionId, opts = {}) {
   const mode = opts.mode || 'rail';
 
   if (mode === 'bus') {
     const minRoutes        = opts.minRoutes        ?? 100;
-    const minStopTimeCount = opts.minStopTimeCount ?? 600_000;
+    const minStopTimeCount = opts.minStopTimeCount ?? getBusMinStopTimes();
     const [routeCount, stopTimeCount, serviceIds, tripCount] = await Promise.all([
       GtfsRoute.countDocuments({ version: versionId }),
       GtfsStopTime.countDocuments({ version: versionId }),
@@ -77,13 +113,18 @@ async function validateBeforeActivation(versionId, opts = {}) {
     if (stopTimeCount < minStopTimeCount)   errors.push(`only ${stopTimeCount} stop_times (threshold: ${minStopTimeCount})`);
     if (serviceIds.length === 0)            errors.push('no active service IDs');
     if (tripCount === 0)                    errors.push('no trips');
+    let startsInFuture = false;
     if (opts.feedDate && opts.feedEndDate) {
-      const today = DateTime.now().setZone('America/New_York').toFormat('yyyyMMdd');
-      if (today < opts.feedDate)     errors.push(`feed starts in the future (feedDate=${opts.feedDate})`);
+      const now = opts.now ?? new Date();
+      const today = DateTime.fromJSDate(now).setZone(ACTIVATION_TZ).toFormat('yyyyMMdd');
+      if (today < opts.feedDate)     startsInFuture = true;
       if (today > opts.feedEndDate)  errors.push(`feed has expired (feedEndDate=${opts.feedEndDate})`);
     }
-    if (errors.length) throw new Error(`[gtfs-static] Bus validation failed: ${errors.join(', ')}`);
-    return;
+    if (errors.length) {
+      if (startsInFuture) errors.push(`feed starts in the future (feedDate=${opts.feedDate})`);
+      throw new Error(`[gtfs-static] Bus validation failed: ${errors.join(', ')}`);
+    }
+    return startsInFuture ? { startsInFuture: true } : {};
   }
 
   // Rail validation
@@ -100,6 +141,61 @@ async function validateBeforeActivation(versionId, opts = {}) {
   if (serviceIds.length === 0)             errors.push('no active service IDs');
   if (stationCodes.length < minStations)   errors.push(`only ${stationCodes.length} stations mapped (threshold: ${minStations})`);
   if (errors.length) throw new Error(`[gtfs-static] Validation failed: ${errors.join(', ')}`);
+  return {};
+}
+
+/**
+ * Promote a version to active and demote the mode's other active version to previous.
+ * Shared by the loader (immediately valid feed) and pending activation.
+ *
+ * @param {mongoose.Types.ObjectId} versionId
+ * @param {string} mode
+ * @param {Date} now
+ * @param {object} [opts]
+ * @param {boolean} [opts.alreadyActive]  versionId was already claimed as active by the caller
+ * @returns {Promise<{demotedId: mongoose.Types.ObjectId|null}>}
+ */
+async function activateVersion(versionId, mode, now, opts = {}) {
+  if (!opts.alreadyActive) {
+    await GtfsVersion.updateOne({ _id: versionId }, { $set: { status: 'active', activateAt: null } });
+  }
+  console.log(`[gtfs-static] ${mode} version ${versionId} is now active`);
+
+  // Demote old active version to 'previous' (keep data for in-flight RT trips)
+  const oldActive = await GtfsVersion.findOne({ status: 'active', mode, _id: { $ne: versionId } });
+  if (oldActive) {
+    await GtfsVersion.updateOne({ _id: oldActive._id }, {
+      $set: { status: 'previous', previousSince: now, lastMatchAt: null },
+    });
+    console.log(`[gtfs-static] ${mode} version ${oldActive._id} demoted to previous`);
+  }
+  return { demotedId: oldActive ? oldActive._id : null };
+}
+
+/**
+ * Activate the mode's pending version if its activateAt has been reached.
+ * Idempotent: the status flip is a conditional update, so concurrent callers can't both swap.
+ *
+ * @param {string} mode
+ * @param {object} opts
+ * @param {Date} opts.now  injected clock
+ * @returns {Promise<{activated: boolean, versionId?: string}>}
+ */
+async function activatePendingIfDue(mode, { now }) {
+  const claimed = await GtfsVersion.findOneAndUpdate(
+    { mode, status: 'pending', activateAt: { $lte: now } },
+    { $set: { status: 'active', activateAt: null } },
+    { sort: { loadedAt: -1 }, new: false },  // pre-update doc: keeps activateAt for the log line
+  ).lean();
+  if (!claimed) return { activated: false };
+
+  const { demotedId } = await activateVersion(claimed._id, mode, now, { alreadyActive: true });
+  console.log(
+    `[gtfs-static] ${mode} pending version ${claimed._id} activated ` +
+    `(activateAt=${claimed.activateAt?.toISOString()}, now=${now.toISOString()}), ` +
+    `${demotedId ? `${demotedId} demoted to previous` : 'no prior active version'}`
+  );
+  return { activated: true, versionId: claimed._id.toString() };
 }
 
 /** Insert docs in batches of BATCH_SIZE. */
@@ -177,9 +273,11 @@ async function cleanupPreviousVersions(mode = 'rail') {
  * @param {Buffer} [opts.zipBuffer]   pre-loaded zip bytes (for testing)
  * @param {boolean} [opts.force]      bypass hash-based skip; always reload
  * @param {number}  [opts.minStations] minimum station codes for validation (rail default 95)
- * @returns {Promise<{skipped?: boolean, newVersionId?: string}>}
+ * @param {Date}    [opts.now]        injected clock (defaults to the current time)
+ * @returns {Promise<{skipped?: boolean, newVersionId?: string, pendingVersionId?: string, activateAt?: Date}>}
  */
 async function loadGtfsStatic(opts = {}) {
+  const now    = opts.now ?? new Date();
   const mode   = opts.mode || 'rail';
   const apiKey = opts.apiKey || process.env.WMATA_API_KEY;
   const feedUrl = FEED_URLS[mode];
@@ -202,9 +300,9 @@ async function loadGtfsStatic(opts = {}) {
   // --- Step 2: Hash check (skip if unchanged, unless force=true) ---
   const feedHash = crypto.createHash('sha256').update(buf).digest('hex');
   if (!opts.force) {
-    const existing = await GtfsVersion.findOne({ feedHash, status: 'active', mode });
+    const existing = await GtfsVersion.findOne({ feedHash, status: { $in: ['active', 'pending'] }, mode });
     if (existing) {
-      console.log(`[gtfs-static] ${mode} feed unchanged — skipping reload`);
+      console.log(`[gtfs-static] ${mode} feed unchanged (matches ${existing.status} version ${existing._id}) — skipping reload`);
       return { skipped: true };
     }
   }
@@ -259,31 +357,39 @@ async function loadGtfsStatic(opts = {}) {
     }
 
     // --- Step 5: Validate and compute meta (before activation) ---
-    await validateBeforeActivation(versionId, {
+    const { startsInFuture } = await validateBeforeActivation(versionId, {
       mode,
       minStations:      opts.minStations,
       minRoutes:        opts.minRoutes,
       minStopTimeCount: opts.minStopTimeCount,
       feedDate,
       feedEndDate,
+      now,
     });
     await computeAndStoreMeta(versionId, feedVersionStr, mode);
 
-    // --- Step 6: Activate new version ---
-    await GtfsVersion.updateOne({ _id: versionId }, { $set: { status: 'active' } });
     const durationSec = Math.round((Date.now() - loadStartMs) / 1000);
     const peakRssMB = Math.round(process.memoryUsage().rss / 1024 / 1024);
     console.log(`[gtfs-static] ${mode} load complete in ${durationSec}s, peak RSS ${peakRssMB} MB`);
-    console.log(`[gtfs-static] ${mode} version ${versionId} is now active`);
 
-    // --- Step 6b: Demote old active version to 'previous' (keep data for in-flight RT trips) ---
-    const oldActive = await GtfsVersion.findOne({ status: 'active', mode, _id: { $ne: versionId } });
-    if (oldActive) {
-      await GtfsVersion.updateOne({ _id: oldActive._id }, {
-        $set: { status: 'previous', previousSince: new Date(), lastMatchAt: null },
-      });
-      console.log(`[gtfs-static] ${mode} version ${oldActive._id} demoted to previous`);
+    // --- Step 6 (future-dated bus feed): keep as pending until feed_start_date 00:00 ET ---
+    if (startsInFuture) {
+      const activateAt = computeActivateAt(feedDate);
+      await GtfsVersion.updateOne({ _id: versionId }, { $set: { status: 'pending', activateAt } });
+      console.log(`[gtfs-static] ${mode} version ${versionId} is pending (feedDate=${feedDate}, activateAt=${activateAt.toISOString()})`);
+
+      // At most one pending per mode — drop older ones only now that the new one validated
+      const stalePending = await GtfsVersion.find({ status: 'pending', mode, _id: { $ne: versionId } });
+      for (const old of stalePending) {
+        console.log(`[gtfs-static] Replacing older pending ${mode} version ${old._id} (feedDate=${old.feedDate})`);
+        await deleteVersionData(old._id);
+        await GtfsVersion.deleteOne({ _id: old._id });
+      }
+      return { pendingVersionId: versionId.toString(), activateAt };
     }
+
+    // --- Step 6: Activate new version, demote old active to previous ---
+    await activateVersion(versionId, mode, now);
 
     return { newVersionId: versionId.toString() };
   } catch (err) {
@@ -520,4 +626,14 @@ async function deleteVersionData(versionId) {
   await GtfsRoute.deleteMany({ version: versionId });
 }
 
-module.exports = { loadGtfsStatic, deriveWmataCode, ROUTE_TO_LINE, computeAndStoreMeta, cleanupPreviousVersions };
+module.exports = {
+  loadGtfsStatic,
+  deriveWmataCode,
+  ROUTE_TO_LINE,
+  computeAndStoreMeta,
+  cleanupPreviousVersions,
+  activatePendingIfDue,
+  getBusMinStopTimes,
+  computeActivateAt,
+  DEFAULT_BUS_MIN_STOP_TIMES,
+};

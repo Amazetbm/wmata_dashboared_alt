@@ -2,7 +2,13 @@
 
 const cron = require('node-cron');
 const GtfsVersion = require('../models/GtfsVersion');
-const { loadGtfsStatic, computeAndStoreMeta, cleanupPreviousVersions } = require('../lib/gtfsStatic/loader');
+const {
+  loadGtfsStatic,
+  computeAndStoreMeta,
+  cleanupPreviousVersions,
+  activatePendingIfDue,
+  getBusMinStopTimes,
+} = require('../lib/gtfsStatic/loader');
 
 const ENABLED_FLAGS = {
   rail: process.env.GTFS_RAIL_SCHEDULE === 'true',
@@ -33,6 +39,11 @@ async function init(mode = 'rail') {
     if (migrated.modifiedCount > 0) {
       console.log(`[scheduleLoader] Migrated ${migrated.modifiedCount} GtfsVersion doc(s) to mode=rail`);
     }
+  }
+
+  // Bus: a pending version may have become due while the process was down
+  if (mode === 'bus') {
+    await runActivationCheck(mode);
   }
 
   const active = await GtfsVersion.findOne({ status: 'active', mode }).sort({ loadedAt: -1 });
@@ -77,13 +88,38 @@ async function init(mode = 'rail') {
     console.log(`[scheduleLoader] Running daily ${mode} GTFS static reload`);
     runLoad(mode).catch(err => console.error(`[scheduleLoader] Daily reload (${mode}) failed:`, err.message));
   }, { timezone: 'America/New_York' });
+
+  // Bus: activate a pending (future-dated) version at its activateAt — checked every minute
+  if (mode === 'bus') {
+    cron.schedule('* * * * *', () => {
+      runActivationCheck(mode);
+    }, { timezone: 'America/New_York' });
+  }
+}
+
+/** Activate a due pending version; never throws (runs from cron and startup). */
+async function runActivationCheck(mode) {
+  try {
+    const result = await activatePendingIfDue(mode, { now: new Date() });
+    if (result?.activated) {
+      console.log(`[scheduleLoader] ${mode} pending version ${result.versionId} activated`);
+    }
+  } catch (err) {
+    console.error(`[scheduleLoader] ${mode} pending activation failed:`, err.message);
+  }
 }
 
 async function runLoad(mode, opts = {}) {
   try {
-    const result = await loadGtfsStatic({ ...opts, mode });
+    const loadOpts = { ...opts, mode };
+    if (mode === 'bus' && loadOpts.minStopTimeCount == null) {
+      loadOpts.minStopTimeCount = getBusMinStopTimes();
+    }
+    const result = await loadGtfsStatic(loadOpts);
     if (result.skipped) {
       console.log(`[scheduleLoader] ${mode} feed unchanged, no reload needed`);
+    } else if (result.pendingVersionId) {
+      console.log(`[scheduleLoader] ${mode} load complete, version ${result.pendingVersionId} pending until ${result.activateAt.toISOString()}`);
     } else {
       console.log(`[scheduleLoader] ${mode} load complete, new version: ${result.newVersionId}`);
     }

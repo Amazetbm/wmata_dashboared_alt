@@ -405,6 +405,30 @@ test('lookupBusScheduledTimesV2: cache cleared when version key changes', async 
   expect(entry?.row?.arrivalSec).toBe(5000); // new version's row
 });
 
+test('lookupBusScheduledTimesV2: pending→active swap (old→previous) matches new-format trips on the next cycle', async () => {
+  const oldV = await makeVersion('active', 'bus');
+  const newV = await makeVersion('pending', 'bus');
+  await makeStopTime(oldV._id, 'OLD_T1', 1, 3600);
+  await makeStopTime(newV._id, 'NEW_T1', 1, 7200);
+
+  // Before 00:00 ET the poller only sees active+previous — the pending version is excluded.
+  // A new-format trip misses and that miss is cached against the old version.
+  const before = { tripId: 'NEW_T1', refCandidates: [{ stopSequence: 1, actualTimeSec: 7300 }] };
+  const r1 = await lookupBusScheduledTimesV2([before], [{ _id: oldV._id, status: 'active', feedDate: '20261101' }]);
+  expect(r1.matchedActive).toBe(0);
+
+  // After activation: new → active, old → previous. Version key changes, cache clears.
+  const after = { tripId: 'NEW_T1', refCandidates: [{ stopSequence: 1, actualTimeSec: 7300 }] };
+  const inFlight = { tripId: 'OLD_T1', refCandidates: [{ stopSequence: 1, actualTimeSec: 3700 }] };
+  const r2 = await lookupBusScheduledTimesV2([after, inFlight], [
+    { _id: oldV._id, status: 'previous', feedDate: '20261101' },
+    { _id: newV._id, status: 'active',   feedDate: '20261209' },
+  ]);
+  expect(r2.matchedActive).toBe(1);
+  expect(r2.matchedPrevious).toBe(1);
+  expect(r2.schedMap.get('NEW_T1:1')?.row?.arrivalSec).toBe(7200);
+});
+
 test('lookupBusScheduledTimesV2: uncached trips queried in one batch; already-cached trips skipped', async () => {
   const v = await makeVersion('active', 'bus');
   await makeStopTime(v._id, 'BUS_D1', 1, 3600);

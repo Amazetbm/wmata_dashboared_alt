@@ -13,6 +13,8 @@ jest.mock('../../lib/gtfsStatic/loader', () => ({
   loadGtfsStatic: jest.fn().mockResolvedValue({ skipped: false, newVersionId: 'mock-id' }),
   computeAndStoreMeta: jest.fn().mockResolvedValue(undefined),
   cleanupPreviousVersions: jest.fn().mockResolvedValue(undefined),
+  activatePendingIfDue: jest.fn().mockResolvedValue({ activated: false }),
+  getBusMinStopTimes: jest.fn().mockReturnValue(600000),
 }));
 
 // Mock node-cron so scheduling doesn't actually fire
@@ -21,7 +23,8 @@ jest.mock('node-cron', () => ({
 }));
 
 // Require module + mock references once — same instance across all tests
-const { loadGtfsStatic, cleanupPreviousVersions } = require('../../lib/gtfsStatic/loader');
+const { loadGtfsStatic, cleanupPreviousVersions, activatePendingIfDue } = require('../../lib/gtfsStatic/loader');
+const cron = require('node-cron');
 const { init } = require('../../jobs/scheduleLoader');
 
 let mongod;
@@ -71,6 +74,15 @@ describe('scheduleLoader init()', () => {
   it('calls cleanupPreviousVersions on init', async () => {
     await init();
     expect(cleanupPreviousVersions).toHaveBeenCalled();
+  });
+
+  it('rail has no pending activation: no minute cron, no activation check, no bus threshold', async () => {
+    await init('rail');
+    await new Promise(r => setImmediate(r));
+
+    expect(cron.schedule.mock.calls.find(c => c[0] === '* * * * *')).toBeUndefined();
+    expect(activatePendingIfDue).not.toHaveBeenCalled();
+    expect(loadGtfsStatic).toHaveBeenCalledWith(expect.not.objectContaining({ minStopTimeCount: expect.anything() }));
   });
 
   it('migrates existing docs without mode field to mode=rail on init(rail)', async () => {
