@@ -366,6 +366,77 @@ describe('bus object in GET /api/schedule/status', () => {
     expect(res.status).toBe(200);
     expect(res.body.bus).toHaveProperty('previousVersion', null);
   });
+
+  it('bus.pending is null when no pending bus version exists', async () => {
+    const res = await request(app).get('/api/schedule/status');
+    expect(res.status).toBe(200);
+    expect(res.body.bus).toHaveProperty('pending', null);
+  });
+
+  describe('with a pending bus version', () => {
+    const GtfsTrip = require('../../models/GtfsTrip');
+    let pendingId;
+
+    beforeAll(async () => {
+      const p = await GtfsVersion.create({
+        feedHash: 'bus-pending-status-hash',
+        feedDate: '20261209',
+        mode: 'bus',
+        status: 'pending',
+        activateAt: new Date('2026-12-09T05:00:00Z'),
+        loadedAt: new Date('2026-12-06T20:05:00Z'),
+        meta: {
+          computedAt: new Date(),
+          feedVersion: 'S2000001',
+          routeCount: 140,
+          stopTimeCount: 512000,
+          serviceIdCount: 8,
+          stationsMappedCount: 0,
+          serviceDateRange: { start: '20261209', end: '20270530' },
+        },
+      });
+      pendingId = p._id;
+      await GtfsTrip.create([
+        { version: pendingId, tripId: 'new_1', routeId: 'A11', serviceId: 'WD' },
+        { version: pendingId, tripId: 'new_2', routeId: 'A11', serviceId: 'WD' },
+        { version: pendingId, tripId: 'new_3', routeId: 'B30', serviceId: 'WD' },
+      ]);
+    });
+
+    afterAll(async () => {
+      await GtfsTrip.deleteMany({ version: pendingId });
+      await GtfsVersion.deleteOne({ _id: pendingId });
+    });
+
+    it('bus.pending reports feedVersion, feedDate, activateAt and counts', async () => {
+      const res = await request(app).get('/api/schedule/status');
+      expect(res.status).toBe(200);
+      expect(res.body.bus.pending).toEqual({
+        feedVersion: 'S2000001',
+        feedDate: '2026-12-09',
+        activateAt: '2026-12-09T05:00:00.000Z',
+        loadedAt: '2026-12-06T20:05:00.000Z',
+        routeCount: 140,
+        tripCount: 3,
+        timepointStopTimeCount: 512000,
+        serviceDateRange: { start: '2026-12-09', end: '2027-05-30' },
+      });
+      // Active bus fields still describe the active version, not the pending one
+      expect(res.body.bus.feedDate).toBe('2026-09-13');
+      expect(res.body.bus.routeCount).toBe(126);
+    });
+
+    it('bus.pending is reported even when no bus version is active yet', async () => {
+      await GtfsVersion.updateOne({ _id: busVersionId }, { $set: { status: 'previous' } });
+      try {
+        const res = await request(app).get('/api/schedule/status');
+        expect(res.body.bus.loaded).toBe(false);
+        expect(res.body.bus.pending.feedDate).toBe('2026-12-09');
+      } finally {
+        await GtfsVersion.updateOne({ _id: busVersionId }, { $set: { status: 'active' } });
+      }
+    });
+  });
 });
 
 // ---- Tests: GET /api/schedule/bus/routes ----

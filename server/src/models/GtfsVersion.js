@@ -5,8 +5,10 @@ const gtfsVersionSchema = new mongoose.Schema({
   feedDate:  { type: String, required: true }, // "YYYYMMDD" from feed_info.txt feed_start_date
   agencyTz:  { type: String, default: 'America/New_York' },
   mode:      { type: String, enum: ['rail', 'bus'], default: 'rail', required: true },
-  status:    { type: String, enum: ['loading', 'active', 'previous', 'stale'], default: 'loading' },
+  status:    { type: String, enum: ['loading', 'pending', 'active', 'previous', 'stale'], default: 'loading' },
   loadedAt:  { type: Date, default: Date.now },
+  // Set only for status 'pending': feed_start_date 00:00 America/New_York
+  activateAt: { type: Date, default: null },
   previousSince: { type: Date, default: null },
   lastMatchAt:   { type: Date, default: null },
   meta: {

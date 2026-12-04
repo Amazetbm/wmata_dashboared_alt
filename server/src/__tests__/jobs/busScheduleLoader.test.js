@@ -14,13 +14,15 @@ jest.mock('../../lib/gtfsStatic/loader', () => ({
   loadGtfsStatic: jest.fn().mockResolvedValue({ skipped: false, newVersionId: 'mock-bus-id' }),
   computeAndStoreMeta: jest.fn().mockResolvedValue(undefined),
   cleanupPreviousVersions: jest.fn().mockResolvedValue(undefined),
+  activatePendingIfDue: jest.fn().mockResolvedValue({ activated: false }),
+  getBusMinStopTimes: jest.requireActual('../../lib/gtfsStatic/loader').getBusMinStopTimes,
 }));
 
 // Mock node-cron so scheduling doesn't actually fire
 const mockSchedule = jest.fn();
 jest.mock('node-cron', () => ({ schedule: mockSchedule }));
 
-const { loadGtfsStatic, cleanupPreviousVersions } = require('../../lib/gtfsStatic/loader');
+const { loadGtfsStatic, cleanupPreviousVersions, activatePendingIfDue } = require('../../lib/gtfsStatic/loader');
 const { init } = require('../../jobs/scheduleLoader');
 
 let mongod;
@@ -107,5 +109,48 @@ describe('scheduleLoader init(bus)', () => {
     const railCall = mockSchedule.mock.calls.find(c => c[0] === '0 3 * * *');
     expect(busCall).toBeDefined();
     expect(railCall).toBeUndefined();
+  });
+});
+
+describe('scheduleLoader init(bus) — pending activation', () => {
+  it('checks for a due pending version at startup (restart after activateAt)', async () => {
+    await init('bus');
+    expect(activatePendingIfDue).toHaveBeenCalledWith('bus', { now: expect.any(Date) });
+  });
+
+  it('registers a per-minute activation check that calls activatePendingIfDue', async () => {
+    await init('bus');
+    const minuteCall = mockSchedule.mock.calls.find(c => c[0] === '* * * * *');
+    expect(minuteCall).toBeDefined();
+    expect(minuteCall[2]).toEqual(expect.objectContaining({ timezone: 'America/New_York' }));
+
+    activatePendingIfDue.mockClear();
+    minuteCall[1]();
+    expect(activatePendingIfDue).toHaveBeenCalledWith('bus', { now: expect.any(Date) });
+  });
+
+  it('a failing activation check is caught and does not break init', async () => {
+    activatePendingIfDue.mockRejectedValueOnce(new Error('mongo down'));
+    const errSpy = jest.spyOn(console, 'error').mockImplementation(() => {});
+    await expect(init('bus')).resolves.toBeUndefined();
+    expect(errSpy).toHaveBeenCalledWith(expect.stringContaining('pending activation failed'), 'mongo down');
+    errSpy.mockRestore();
+  });
+});
+
+describe('scheduleLoader runLoad(bus) — GTFS_BUS_MIN_STOP_TIMES', () => {
+  afterEach(() => { delete process.env.GTFS_BUS_MIN_STOP_TIMES; });
+
+  it('passes the configured threshold to the loader', async () => {
+    process.env.GTFS_BUS_MIN_STOP_TIMES = '250000';
+    await init('bus'); // no active version → immediate load
+    await new Promise(r => setImmediate(r));
+    expect(loadGtfsStatic).toHaveBeenCalledWith(expect.objectContaining({ mode: 'bus', minStopTimeCount: 250000 }));
+  });
+
+  it('passes the 600000 default when unset', async () => {
+    await init('bus');
+    await new Promise(r => setImmediate(r));
+    expect(loadGtfsStatic).toHaveBeenCalledWith(expect.objectContaining({ mode: 'bus', minStopTimeCount: 600000 }));
   });
 });

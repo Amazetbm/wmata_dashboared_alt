@@ -29,6 +29,26 @@ function isoDate(yyyymmdd) {
   return `${yyyymmdd.slice(0, 4)}-${yyyymmdd.slice(4, 6)}-${yyyymmdd.slice(6, 8)}`;
 }
 
+/** Status summary for a pending (future-dated) bus version, or null. */
+async function buildPendingStatus(pending) {
+  if (!pending) return null;
+  const metaReady = !!pending.meta?.computedAt;
+  const tripCount = await GtfsTrip.countDocuments({ version: pending._id });
+  return {
+    feedVersion: metaReady ? (pending.meta.feedVersion || null) : null,
+    feedDate: isoDate(pending.feedDate),
+    activateAt: pending.activateAt,
+    loadedAt: pending.loadedAt,
+    routeCount: metaReady ? pending.meta.routeCount : null,
+    tripCount,
+    timepointStopTimeCount: metaReady ? pending.meta.stopTimeCount : null,
+    serviceDateRange: metaReady ? {
+      start: isoDate(pending.meta.serviceDateRange?.start),
+      end:   isoDate(pending.meta.serviceDateRange?.end),
+    } : null,
+  };
+}
+
 /**
  * GET /api/schedule/status
  * Returns feature flag state plus basic stats about the loaded feed.
@@ -37,7 +57,7 @@ router.get('/status', async (req, res) => {
   if (!isEnabled()) return res.status(503).json(DISABLED_RESP);
 
   try {
-    const [version, prevVersion, busVersion, busPrevVersion] = await Promise.all([
+    const [version, prevVersion, busVersion, busPrevVersion, busPendingVersion] = await Promise.all([
       GtfsVersion.findOne({ status: 'active', mode: 'rail' }).sort({ loadedAt: -1 }).lean(),
       GtfsVersion.findOne({ status: 'previous', mode: 'rail' }, { feedDate: 1, loadedAt: 1, previousSince: 1 }).lean(),
       isBusEnabled()
@@ -46,6 +66,9 @@ router.get('/status', async (req, res) => {
       isBusEnabled()
         ? GtfsVersion.findOne({ status: 'previous', mode: 'bus' },
             { feedDate: 1, loadedAt: 1, previousSince: 1 }).lean()
+        : Promise.resolve(null),
+      isBusEnabled()
+        ? GtfsVersion.findOne({ status: 'pending', mode: 'bus' }).sort({ loadedAt: -1 }).lean()
         : Promise.resolve(null),
     ]);
     if (!version) {
@@ -65,10 +88,11 @@ router.get('/status', async (req, res) => {
 
     // Build bus status object
     let busObj;
+    const busPending = isBusEnabled() ? await buildPendingStatus(busPendingVersion) : null;
     if (!isBusEnabled()) {
       busObj = { enabled: false };
     } else if (!busVersion) {
-      busObj = { enabled: true, loaded: false };
+      busObj = { enabled: true, loaded: false, pending: busPending };
     } else {
       const [busTripCount, busServiceResult] = await Promise.all([
         GtfsTrip.countDocuments({ version: busVersion._id }),
@@ -93,6 +117,7 @@ router.get('/status', async (req, res) => {
           ? { feedDate: busPrevVersion.feedDate, loadedAt: busPrevVersion.loadedAt,
               previousSince: busPrevVersion.previousSince }
           : null,
+        pending: busPending,
       };
     }
 
