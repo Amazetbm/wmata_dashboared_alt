@@ -8,6 +8,7 @@ const FEED_LABELS = {
   busTripUpdates:       'Bus trip updates (GTFS-RT)',
   railVehiclePositions: 'Rail vehicle positions (GTFS-RT)',
   busVehiclePositions:  'Bus vehicle positions (GTFS-RT)',
+  elevatorIncidents:    'Elevator outages',
 };
 
 /**

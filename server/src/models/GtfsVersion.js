@@ -11,6 +11,9 @@ const gtfsVersionSchema = new mongoose.Schema({
   activateAt: { type: Date, default: null },
   previousSince: { type: Date, default: null },
   lastMatchAt:   { type: Date, default: null },
+  // Last time the loader compared the upstream feed against this version (set on every load,
+  // changed or not). Startup reloads when this is older than GTFS_STALE_CHECK_HOURS.
+  lastCheckedAt: { type: Date, default: null },
   meta: {
     computedAt:          { type: Date, default: null },  // null = meta not yet computed
     feedVersion:         { type: String, default: '' },

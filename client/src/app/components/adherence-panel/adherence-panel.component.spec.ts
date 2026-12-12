@@ -284,6 +284,39 @@ describe('AdherencePanelComponent', () => {
     expect(chips[1].textContent.trim()).toContain('1 unscheduled');
   });
 
+  it('shows the inactive trip count from the live schedule summary as a chip', async () => {
+    await vi.advanceTimersByTimeAsync(0);
+    httpMock.expectOne('/api/adherence/live').flush(makeAdherenceResponse([]));
+    await vi.advanceTimersByTimeAsync(0);
+
+    component.scheduleAvailable.set(true);
+    component.scheduleMode.set('schedule');
+    await vi.advanceTimersByTimeAsync(30_000);
+    httpMock.expectOne('/api/adherence/schedule/live').flush(makeScheduleResponse({
+      summary: { total: 1, early: 0, onTime: 1, minor: 0, significant: 0, noPrediction: 0, canceled: 0, unscheduled: 0, added: 0, inactive: 4 },
+    }));
+    await vi.advanceTimersByTimeAsync(0);
+
+    expect(component.inactiveCount()).toBe(4);
+    const chip = fixture.nativeElement.querySelector('.chip.inactive');
+    expect(chip?.textContent.trim()).toBe('4 inactive');
+  });
+
+  it('no inactive chip when the summary has no inactive field (older snapshots)', async () => {
+    await vi.advanceTimersByTimeAsync(0);
+    httpMock.expectOne('/api/adherence/live').flush(makeAdherenceResponse([]));
+    await vi.advanceTimersByTimeAsync(0);
+
+    component.scheduleAvailable.set(true);
+    component.scheduleMode.set('schedule');
+    await vi.advanceTimersByTimeAsync(30_000);
+    httpMock.expectOne('/api/adherence/schedule/live').flush(makeScheduleResponse());
+    await vi.advanceTimersByTimeAsync(0);
+
+    expect(component.inactiveCount()).toBe(0);
+    expect(fixture.nativeElement.querySelector('.chip.inactive')).toBeNull();
+  });
+
   it('in schedule mode, historical view calls getHistoricalScheduleAdherence', async () => {
     await vi.advanceTimersByTimeAsync(0);
     httpMock.expectOne('/api/adherence/live').flush(makeAdherenceResponse([]));

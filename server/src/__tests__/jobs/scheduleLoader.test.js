@@ -71,6 +71,51 @@ describe('scheduleLoader init()', () => {
     expect(loadGtfsStatic).not.toHaveBeenCalled();
   });
 
+  it('checks for a newer feed at startup when the active version was last checked > 24h ago', async () => {
+    const now = new Date('2026-12-11T21:00:00Z');
+    await GtfsVersion.create({
+      feedHash: 'old-hash', feedDate: '20261110', status: 'active',
+      loadedAt: new Date('2026-11-16T20:00:00Z'),   // ~25 days before now, never re-checked
+    });
+
+    await init('rail', { now });
+    await new Promise(r => setImmediate(r));
+
+    expect(loadGtfsStatic).toHaveBeenCalledTimes(1);
+    // Non-forced: an unchanged upstream feed is skipped by the hash check
+    expect(loadGtfsStatic).toHaveBeenCalledWith(expect.not.objectContaining({ force: true }));
+  });
+
+  it('defers when the active version is old but was checked recently', async () => {
+    const now = new Date('2026-12-11T21:00:00Z');
+    await GtfsVersion.create({
+      feedHash: 'old-hash', feedDate: '20261110', status: 'active',
+      loadedAt: new Date('2026-11-16T20:00:00Z'),
+      lastCheckedAt: new Date('2026-12-11T08:00:00Z'), // 13h ago
+    });
+
+    await init('rail', { now });
+    await new Promise(r => setImmediate(r));
+
+    expect(loadGtfsStatic).not.toHaveBeenCalled();
+  });
+
+  it('honours GTFS_STALE_CHECK_HOURS', async () => {
+    const now = new Date('2026-12-11T21:00:00Z');
+    await GtfsVersion.create({
+      feedHash: 'old-hash', feedDate: '20261110', status: 'active',
+      loadedAt: new Date('2026-12-11T08:00:00Z'), // 13h ago
+    });
+    process.env.GTFS_STALE_CHECK_HOURS = '6';
+    try {
+      await init('rail', { now });
+      await new Promise(r => setImmediate(r));
+    } finally {
+      delete process.env.GTFS_STALE_CHECK_HOURS;
+    }
+    expect(loadGtfsStatic).toHaveBeenCalledTimes(1);
+  });
+
   it('calls cleanupPreviousVersions on init', async () => {
     await init();
     expect(cleanupPreviousVersions).toHaveBeenCalled();

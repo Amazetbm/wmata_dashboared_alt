@@ -35,6 +35,7 @@ interface Summary { total: number; onTime: number; minor: number; significant: n
 interface ScheduleSummary {
   total: number; early: number; onTime: number; minor: number; significant: number;
   noPrediction: number; canceled: number; unscheduled: number; added: number;
+  inactive?: number;  // scheduled, no future stop updates (not yet departed or complete); not in total
 }
 
 interface HistSnap { snapshotAt: string; summary: Summary; }
@@ -78,6 +79,7 @@ export class AdherencePanelComponent implements OnInit, OnDestroy {
   scheduleSummary = signal<ScheduleSummary>({ total: 0, early: 0, onTime: 0, minor: 0, significant: 0, noPrediction: 0, canceled: 0, unscheduled: 0, added: 0 });
   canceledCount = signal(0);
   unscheduledCount = signal(0);
+  inactiveCount = signal(0);
   degraded = signal(false);
   coverageRate = signal<number | null>(null);
 
@@ -165,6 +167,7 @@ export class AdherencePanelComponent implements OnInit, OnDestroy {
       this.applyScheduleFilter();
       this.canceledCount.set(data.summary?.canceled ?? 0);
       this.unscheduledCount.set(data.summary?.unscheduled ?? 0);
+      this.inactiveCount.set(data.summary?.inactive ?? 0);
       this.degraded.set(data.degraded ?? false);
       this.coverageRate.set(data.coverageRate ?? null);
     }

@@ -40,6 +40,7 @@ const ALERT_FLAGS = {
   busTripUpdates:       GTFS_BUS_TRIP_UPDATES_ENABLED,
   railSchedule:         process.env.GTFS_RAIL_SCHEDULE === 'true',
   busSchedule:          process.env.GTFS_BUS_SCHEDULE  === 'true',
+  elevators:            true,  // ElevatorIncidents is always fetched
 };
 
 // Bus schedule adherence thresholds (WMATA official: 2 min early to 7 min late)
@@ -74,6 +75,15 @@ if (GTFS_TRIP_UPDATES_ENABLED) {
 let railOccupancyAvailable = null;
 let busOccupancyAvailable  = null;
 
+// Latest rail results for the alert engine. Kept across cycles so one failed fetch doesn't
+// read as "everything cleared"; the alert health checks decide whether they're fresh enough.
+const lastRail = {
+  scheduleAdherence: null,  // { snapshotAt, coverageRate, degraded, lineSummaries }
+  headway: null,            // computeAdherence() result incl. tracks
+  elevators: null,          // ElevatorIncidents array
+  versionIds: [],           // rail GtfsVersion ids (active + previous) as strings
+};
+
 /**
  * Compute a schedule adherence snapshot from enriched trip objects
  * (after VP join and delay computation).  Pure function — no DB.
@@ -86,15 +96,21 @@ let busOccupancyAvailable  = null;
  *
  * summary.total counts SCHEDULED trips only.
  *
+ * rawTrips must NOT include inactive SCHEDULED trips (no future stop-time updates — not yet
+ * departed or already complete); pass their per-line counts via options.inactiveByLine.
+ * Inactive trips are reported as a count and excluded from total / noPrediction / on-time %.
+ *
  * @param {object[]} rawTrips    - decoded trips with trainId/vehicleId/delaySeconds/delayLabel/scheduleRelationship
  * @param {boolean}  degraded
  * @param {number}   coverageRate  - fraction [0,1] of trips matched to static schedule
+ * @param {object}   [options]
+ * @param {Record<string, number>} [options.inactiveByLine={}]  lineCode → inactive SCHEDULED trips
  * @returns {object}  Payload for ScheduleAdherenceSnapshot.create (minus snapshotAt/feedTimestamp)
  */
-function computeScheduleAdherence(rawTrips, degraded, coverageRate) {
+function computeScheduleAdherence(rawTrips, degraded, coverageRate, { inactiveByLine = {} } = {}) {
   const summary = {
     total: 0, early: 0, onTime: 0, minor: 0, significant: 0,
-    noPrediction: 0, canceled: 0, unscheduled: 0, added: 0,
+    noPrediction: 0, canceled: 0, unscheduled: 0, added: 0, inactive: 0,
   };
   const byLine  = {};
   const trainRecords = [];
@@ -104,10 +120,15 @@ function computeScheduleAdherence(rawTrips, degraded, coverageRate) {
       byLine[lineCode] = {
         lineCode,
         total: 0, early: 0, onTime: 0, minor: 0, significant: 0,
-        noPrediction: 0, canceled: 0, unscheduled: 0, added: 0,
+        noPrediction: 0, canceled: 0, unscheduled: 0, added: 0, inactive: 0,
       };
     }
     return byLine[lineCode];
+  }
+
+  for (const [lineCode, n] of Object.entries(inactiveByLine)) {
+    summary.inactive += n;
+    if (lineCode !== 'null') ensureLine(lineCode).inactive += n;
   }
 
   for (const trip of rawTrips) {
@@ -154,7 +175,7 @@ function computeScheduleAdherence(rawTrips, degraded, coverageRate) {
   }
 
   const withDelay = trainRecords.filter(t => t.delaySeconds !== null).length;
-  console.log(`[poller] Schedule adherence: ${summary.total} scheduled, ${withDelay} with delay, canceled=${summary.canceled}, degraded=${degraded}`);
+  console.log(`[poller] Schedule adherence: ${summary.total} scheduled (${summary.inactive} inactive), ${withDelay} with delay, canceled=${summary.canceled}, degraded=${degraded}`);
 
   return {
     summary,
@@ -163,6 +184,28 @@ function computeScheduleAdherence(rawTrips, degraded, coverageRate) {
     coverageRate,
     degraded,
   };
+}
+
+/**
+ * Split decoded rail trips into active trips and inactive SCHEDULED trips (no future
+ * stop-time update: not yet departed or already complete). Non-SCHEDULED trips are always
+ * active here — the decoder never gives them a reference stop. Mirrors the bus partition.
+ *
+ * @param {object[]} rawTrips
+ * @returns {{ activeTrips: object[], inactiveByLine: Record<string, number> }}
+ */
+function partitionInactiveRailTrips(rawTrips) {
+  const inactiveByLine = {};
+  const activeTrips = [];
+  for (const t of rawTrips) {
+    const sr = t.scheduleRelationship ?? 0;
+    if (sr === 0 && t.refStopSequence == null) {
+      inactiveByLine[t.lineCode] = (inactiveByLine[t.lineCode] || 0) + 1;
+    } else {
+      activeTrips.push(t);
+    }
+  }
+  return { activeTrips, inactiveByLine };
 }
 
 function computeAdherence(trainPositions, standardRoutes) {
@@ -185,6 +228,7 @@ function computeAdherence(trainPositions, standardRoutes) {
   }
 
   const trains = [];
+  const tracks = [];
   for (const [key, group] of Object.entries(groups)) {
     const [lineCode, dirStr] = key.split('_');
     const trackNum = parseInt(dirStr, 10);
@@ -192,6 +236,7 @@ function computeAdherence(trainPositions, standardRoutes) {
 
     group.sort((a, b) => a.currentSeq - b.currentSeq);
     const spacing = len / (group.length + 1);
+    tracks.push({ lineCode, directionNum: trackNum, routeLen: len, spacing, count: group.length });
     const minorThreshold = spacing * 0.10;
     const significantThreshold = spacing * 0.25;
 
@@ -234,7 +279,8 @@ function computeAdherence(trainPositions, standardRoutes) {
     else byLine[t.lineCode].significant++;
   }
 
-  return { trains, summary, lineSummaries: Object.values(byLine) };
+  // tracks: per line+direction ideal spacing (used by rail.bunching_gap; not persisted)
+  return { trains, summary, lineSummaries: Object.values(byLine), tracks };
 }
 
 /**
@@ -607,6 +653,8 @@ async function fetchAndStore() {
 
   // Will be populated by VP block if GTFS_RAIL_ENABLED; used by TU block
   let tripToTrainMap = new Map();
+  // Decoded rail TU trips from this cycle (null if the fetch/decode failed); for the alert engine
+  let railTripsThisCycle = null;
 
   try {
     const feeds = [
@@ -657,6 +705,8 @@ async function fetchAndStore() {
     if (elevRes.status === 'fulfilled') {
       const rawOutages = elevRes.value.data.ElevatorIncidents || [];
       snapshotCache.set('elevators', rawOutages);
+      lastRail.elevators = rawOutages;
+      feedHealth.record('elevatorIncidents', { fetchedAt: snapshotAt });
       const outages = rawOutages.map(e => ({ ...e, snapshotAt }));
       if (outages.length) await ElevatorOutage.insertMany(outages);
     } else {
@@ -752,12 +802,14 @@ async function fetchAndStore() {
           trip.trainId = tripToTrainMap.get(trip.tripId)
             ?? (/^\d+$/.test(trip.vehicleId ?? '') ? trip.vehicleId : null);
         }
+        railTripsThisCycle = rawTrips;
 
         // Static schedule lookup — compute delaySeconds per trip (active + previous versions)
         const versions = await GtfsVersion.find(
-          { status: { $in: ['active', 'previous'] } },
+          { mode: 'rail', status: { $in: ['active', 'previous'] } },
           { _id: 1, status: 1, feedDate: 1 },
         ).lean();
+        lastRail.versionIds = versions.map(v => String(v._id));
         const matchableTrips = rawTrips.filter(t => t.refStopSequence != null);
 
         if (versions.length && matchableTrips.length) {
@@ -792,6 +844,9 @@ async function fetchAndStore() {
             const entry = schedMap.get(`${trip.tripId}:${trip.refStopSequence}`);
             if (!entry) continue;
             const row = entry.row;
+            // Which schedule version this trip matched — alert rules judge each service date
+            // against the version its RT trips actually use (handles the feed swap).
+            trip.matchedVersionId = String(row.version);
 
             // Convert YYYYMMDD startDate to "YYYY-MM-DD" for gtfsToUtc
             const dateStr = trip.startDate
@@ -815,10 +870,14 @@ async function fetchAndStore() {
 
           // Compute and persist schedule adherence snapshot
           try {
-            const sas = computeScheduleAdherence(rawTrips, degraded, matchRate);
+            const { activeTrips, inactiveByLine } = partitionInactiveRailTrips(rawTrips);
+            const sas = computeScheduleAdherence(activeTrips, degraded, matchRate, { inactiveByLine });
             await ScheduleAdherenceSnapshot.create({
               snapshotAt, feedTimestamp: tuFeedTs, ...sas, matchedActive, matchedPrevious,
             });
+            lastRail.scheduleAdherence = {
+              snapshotAt, coverageRate: sas.coverageRate, degraded, lineSummaries: sas.lineSummaries,
+            };
           } catch (err) {
             console.error('[poller] ScheduleAdherence computation error:', err.message);
           }
@@ -979,6 +1038,7 @@ async function fetchAndStore() {
         const standardRoutes = await railGeometry.getStandardRoutes();
         const adherence = computeAdherence(trainPositions, standardRoutes);
         await AdherenceSnapshot.create({ snapshotAt, ...adherence });
+        lastRail.headway = adherence;
       } catch (err) {
         console.error('Adherence computation error:', err.message);
       }
@@ -986,7 +1046,15 @@ async function fetchAndStore() {
 
     // Alert engine — isolated so an alert failure never affects polling
     try {
-      await runAlertCycle({ now: new Date(), snapshotAt, flags: ALERT_FLAGS, data: { trainPositions } });
+      await runAlertCycle({
+        now: new Date(),
+        snapshotAt,
+        flags: ALERT_FLAGS,
+        data: {
+          trainPositions,
+          rail: { ...lastRail, trips: railTripsThisCycle },
+        },
+      });
     } catch (err) {
       console.error('[alerts] evaluation error:', err.message);
     }
@@ -1008,4 +1076,4 @@ function startPolling() {
   wmataUsage.scheduleHourlyLog();
 }
 
-module.exports = { startPolling, fetchAndStore, computeScheduleAdherence, lookupScheduledTimes, computeBusScheduleAdherence, lookupBusScheduledTimes, lookupBusScheduledTimesV2, classifyBusDelay, selectCurrentTrips };
+module.exports = { startPolling, fetchAndStore, computeScheduleAdherence, partitionInactiveRailTrips, computeAdherence, lookupScheduledTimes, computeBusScheduleAdherence, lookupBusScheduledTimes, lookupBusScheduledTimesV2, classifyBusDelay, selectCurrentTrips };

@@ -161,13 +161,21 @@ async function activateVersion(versionId, mode, now, opts = {}) {
   }
   console.log(`[gtfs-static] ${mode} version ${versionId} is now active`);
 
-  // Demote old active version to 'previous' (keep data for in-flight RT trips)
-  const oldActive = await GtfsVersion.findOne({ status: 'active', mode, _id: { $ne: versionId } });
+  // Demote every other active version of this mode. The newest becomes 'previous' (kept for
+  // in-flight RT trips); any older ones are leftovers from an earlier partial swap and go to
+  // 'stale', which cleanupPreviousVersions deletes.
+  const oldActives = await GtfsVersion.find({ status: 'active', mode, _id: { $ne: versionId } })
+    .sort({ loadedAt: -1 });
+  const [oldActive, ...surplus] = oldActives;
   if (oldActive) {
     await GtfsVersion.updateOne({ _id: oldActive._id }, {
       $set: { status: 'previous', previousSince: now, lastMatchAt: null },
     });
     console.log(`[gtfs-static] ${mode} version ${oldActive._id} demoted to previous`);
+  }
+  for (const v of surplus) {
+    await GtfsVersion.updateOne({ _id: v._id }, { $set: { status: 'stale' } });
+    console.log(`[gtfs-static] ${mode} version ${v._id} was also active — marked stale`);
   }
   return { demotedId: oldActive ? oldActive._id : null };
 }
@@ -227,10 +235,18 @@ function parseFile(fileEntry) {
  *   - Any version older than 36 hours
  *   - Any version older than 1 hour that has never matched a live trip (lastMatchAt === null)
  *   - Surplus versions beyond the newest one (keeps at most 1 previous)
+ *   - Every 'stale' version (an extra active left behind by an earlier swap)
  *
  * @param {string} [mode='rail']
  */
 async function cleanupPreviousVersions(mode = 'rail') {
+  const staleVersions = await GtfsVersion.find({ status: 'stale', mode });
+  for (const v of staleVersions) {
+    console.log(`[gtfs-static] Cleaning up stale ${mode} version ${v._id}`);
+    await deleteVersionData(v._id);
+    await GtfsVersion.deleteOne({ _id: v._id });
+  }
+
   const prevVersions = await GtfsVersion.find({ status: 'previous', mode }).sort({ previousSince: -1 });
   if (!prevVersions.length) return;
 
@@ -303,6 +319,8 @@ async function loadGtfsStatic(opts = {}) {
     const existing = await GtfsVersion.findOne({ feedHash, status: { $in: ['active', 'pending'] }, mode });
     if (existing) {
       console.log(`[gtfs-static] ${mode} feed unchanged (matches ${existing.status} version ${existing._id}) — skipping reload`);
+      // Record the check so startup doesn't re-download an unchanged feed on every restart
+      await GtfsVersion.updateMany({ mode, status: 'active' }, { $set: { lastCheckedAt: now } });
       return { skipped: true };
     }
   }
