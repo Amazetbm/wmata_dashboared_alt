@@ -1,6 +1,7 @@
 'use strict';
 
 const { DateTime } = require('luxon');
+const mongoose = require('mongoose');
 const GtfsVersion = require('../../models/GtfsVersion');
 const GtfsRoute = require('../../models/GtfsRoute');
 const GtfsStop = require('../../models/GtfsStop');
@@ -189,10 +190,128 @@ async function getScheduledTripsInService(lineCode, localDateStr, versionId, mod
   }));
 }
 
+// ── Trip windows ─────────────────────────────────────────────────────────────
+// A version's stop_times never change after load, so the per-trip span aggregation
+// (~24k rail trips, ~0.7 s) is cached per version; the service-date filter is cached
+// per (version, serviceDate). pruneTripWindowCache() drops versions no longer in use.
+
+/** versionId → Promise<Map<tripId, span>> */
+const tripSpanCache = new Map();
+/** `${versionId}|${serviceDate}` → Promise<window[]> */
+const tripWindowCache = new Map();
+
+function toObjectId(vid) {
+  return vid instanceof mongoose.Types.ObjectId ? vid : new mongoose.Types.ObjectId(String(vid));
+}
+
+function cached(map, key, load) {
+  if (!map.has(key)) {
+    const p = load();
+    map.set(key, p);
+    p.catch(() => map.delete(key)); // never cache a failure
+  }
+  return map.get(key);
+}
+
+/** One aggregation per version: first departure / last arrival per trip, plus trip + route metadata. */
+function loadTripSpans(versionId) {
+  const vid = toObjectId(versionId);
+  return cached(tripSpanCache, String(vid), async () => {
+    const [spans, trips, routes] = await Promise.all([
+      GtfsStopTime.aggregate([
+        { $match: { version: vid } },
+        { $group: { _id: '$tripId', startSec: { $min: '$departureSec' }, endSec: { $max: '$arrivalSec' } } },
+      ]).allowDiskUse(true),
+      GtfsTrip.find({ version: vid }, { tripId: 1, routeId: 1, serviceId: 1, directionId: 1, tripHeadsign: 1 }).lean(),
+      GtfsRoute.find({ version: vid }, { routeId: 1, lineCode: 1 }).lean(),
+    ]);
+    const lineOf = new Map(routes.map(r => [r.routeId, r.lineCode]));
+    const tripOf = new Map(trips.map(t => [t.tripId, t]));
+    const out = new Map();
+    for (const s of spans) {
+      const t = tripOf.get(s._id);
+      if (!t || s.startSec == null || s.endSec == null) continue;
+      out.set(s._id, {
+        tripId: s._id,
+        routeId: t.routeId,
+        lineCode: lineOf.get(t.routeId) || null,
+        directionId: t.directionId ?? null,
+        headsign: t.tripHeadsign ?? null,
+        serviceId: t.serviceId,
+        startSec: s.startSec,
+        endSec: s.endSec,
+      });
+    }
+    return out;
+  });
+}
+
+/**
+ * Scheduled window (first departure → last arrival) for every trip running on a service date.
+ * Callers wanting everything in progress "now" should ask for yesterday AND today (Eastern):
+ * after-midnight trips belong to yesterday's service date with seconds ≥ 86400.
+ *
+ * @param {'rail'|'bus'} mode
+ * @param {string} serviceDate  "YYYY-MM-DD" (agency local date)
+ * @param {Array<mongoose.Types.ObjectId|string>} versionIds
+ * @returns {Promise<Array<{ key: string, tripId: string, serviceDate: string, versionId: string,
+ *   routeId: string, lineCode: string|null, directionId: number|null, headsign: string|null,
+ *   startSec: number, endSec: number, start: Date, end: Date }>>}
+ *   key is `${tripId}|YYYYMMDD`, matching GTFS-RT trip.tripId + trip.startDate.
+ */
+async function getTripWindows(mode, serviceDate, versionIds) {
+  const lists = await Promise.all(versionIds.map(versionId => {
+    const vid = toObjectId(versionId);
+    return cached(tripWindowCache, `${vid}|${serviceDate}`, async () => {
+      const [spans, serviceIds] = await Promise.all([
+        loadTripSpans(vid),
+        getActiveServiceIds(serviceDate, vid, mode),
+      ]);
+      const active = new Set(serviceIds);
+      const compact = serviceDate.replace(/-/g, '');
+      const windows = [];
+      for (const s of spans.values()) {
+        if (!active.has(s.serviceId)) continue;
+        windows.push({
+          key: `${s.tripId}|${compact}`,
+          tripId: s.tripId,
+          serviceDate,
+          versionId: String(vid),
+          routeId: s.routeId,
+          lineCode: s.lineCode,
+          directionId: s.directionId,
+          headsign: s.headsign,
+          startSec: s.startSec,
+          endSec: s.endSec,
+          start: gtfsToUtc(serviceDate, s.startSec),
+          end: gtfsToUtc(serviceDate, s.endSec),
+        });
+      }
+      return windows;
+    });
+  }));
+  return lists.flat();
+}
+
+/** Drop cached spans/windows for versions not in keepVersionIds (deleted or swapped out). */
+function pruneTripWindowCache(keepVersionIds) {
+  const keep = new Set(keepVersionIds.map(String));
+  for (const key of tripSpanCache.keys()) if (!keep.has(key)) tripSpanCache.delete(key);
+  for (const key of tripWindowCache.keys()) if (!keep.has(key.split('|')[0])) tripWindowCache.delete(key);
+}
+
+/** Exposed for tests. */
+function _tripWindowCacheSizes() {
+  return { spans: tripSpanCache.size, windows: tripWindowCache.size };
+}
+
 module.exports = {
   getActiveVersionId,
   getActiveServiceIds,
   getScheduledDepartures,
   getTripSchedule,
   getScheduledTripsInService,
+  getTripWindows,
+  pruneTripWindowCache,
+  _tripWindowCacheSizes,
 };

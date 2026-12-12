@@ -204,6 +204,32 @@ describe('AlertsPanelComponent', () => {
       expect(nav).not.toHaveBeenCalled();
     });
 
+    it('rail.bunching_gap alert (dedupeKey has direction, scope is the line) focuses the line', async () => {
+      vi.spyOn(router, 'url', 'get').mockReturnValue('/rail');
+      const dispatch = vi.spyOn(mapCommands, 'dispatch');
+      const btn = await expandWith(makeAlert({
+        type: 'rail.bunching_gap', mode: 'rail', severity: 'info', scope: { kind: 'line', id: 'YL' },
+        dedupeKey: 'rail.bunching_gap:line:YL:1', title: 'Yellow Line (direction 1): bunched trains',
+        details: { direction: 1, trainCount: 6, bunching: 'trains 508 & 406 at circuits 20/24 (0.20× ideal spacing)' },
+      }));
+      btn.click();
+      expect(dispatch).toHaveBeenCalledWith({ action: 'focus_line', target: 'YL' });
+    });
+
+    it('rail.elevator_outage alert on /bus: queues focus_station on the rail map', async () => {
+      vi.spyOn(router, 'url', 'get').mockReturnValue('/bus');
+      const nav = vi.spyOn(router, 'navigate').mockResolvedValue(true);
+      const btn = await expandWith(makeAlert({
+        type: 'rail.elevator_outage', mode: 'rail', severity: 'info', scope: { kind: 'station', id: 'A01' },
+        dedupeKey: 'rail.elevator_outage:unit:ELEVATOR:A01X01', title: 'Elevator out at Metro Center',
+        details: { unit: 'A01X01', station: 'Metro Center' },
+      }));
+      btn.click();
+      await settle();
+      expect(nav).toHaveBeenCalledWith(['/rail']);
+      expect(mapCommands.drainPendingRailAction()).toEqual({ action: 'focus_station', target: 'A01' });
+    });
+
     it('route alert on /rail: queues a pending bus action and navigates to /bus', async () => {
       vi.spyOn(router, 'url', 'get').mockReturnValue('/rail');
       const nav = vi.spyOn(router, 'navigate').mockResolvedValue(true);

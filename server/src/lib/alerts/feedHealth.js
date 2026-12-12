@@ -11,6 +11,7 @@ const FEEDS = [
   'busTripUpdates',
   'railVehiclePositions',
   'busVehiclePositions',
+  'elevatorIncidents',
 ];
 
 function createFeedHealth(startedAt = new Date()) {

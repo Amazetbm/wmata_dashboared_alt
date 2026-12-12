@@ -49,6 +49,46 @@ describe('computeHealth', () => {
     expect(h2.busTripUpdatesFresh).toBe(true);
   });
 
+  describe('railScheduleMatchHealthy', () => {
+    const flags = { railSchedule: true };
+    const loaded = { rail: true };
+    const match = (ageSec, coverageRate) => ({ snapshotAt: ago(ageSec), coverageRate });
+    const check = (m, extra = {}) => computeHealth({
+      feeds: feedsWith({}), flags, now: NOW, config, scheduleLoaded: loaded, railScheduleMatch: m, ...extra,
+    }).railScheduleMatchHealthy;
+
+    test('healthy when the latest result is fresh and matched ≥ 80%', () => {
+      expect(check(match(30, 0.95))).toBe(true);
+      expect(check(match(30, 0.80))).toBe(true);
+    });
+    test('unhealthy when degraded (< 0.80)', () => {
+      expect(check(match(30, 0.79))).toBe(false);
+      expect(check(match(30, 0))).toBe(false);
+    });
+    test('unhealthy when stale (> 180 s) or missing', () => {
+      expect(check(match(181, 1))).toBe(false);
+      expect(check(null)).toBe(false);
+    });
+    test('unhealthy when the schedule is not loaded', () => {
+      expect(check(match(30, 1), { scheduleLoaded: { rail: false } })).toBe(false);
+    });
+    test('thresholds come from config', () => {
+      const strict = loadConfig({ ALERT_RAIL_MATCH_MIN_RATE: '0.99', ALERT_RAIL_MATCH_MAX_AGE_SEC: '60' });
+      const h = m => computeHealth({ feeds: feedsWith({}), flags, now: NOW, config: strict, scheduleLoaded: loaded, railScheduleMatch: m });
+      expect(h(match(30, 0.95)).railScheduleMatchHealthy).toBe(false);
+      expect(h(match(90, 1)).railScheduleMatchHealthy).toBe(false);
+      expect(h(match(30, 1)).railScheduleMatchHealthy).toBe(true);
+    });
+  });
+
+  test('railElevatorFeedFresh needs real elevator data, not just a recent boot', () => {
+    const flags = { elevators: true };
+    expect(computeHealth({ feeds: feedsWith({}), flags, now: NOW, config }).railElevatorFeedFresh).toBe(false);
+    expect(computeHealth({ feeds: feedsWith({ elevatorIncidents: 30 }), flags, now: NOW, config }).railElevatorFeedFresh).toBe(true);
+    expect(computeHealth({ feeds: feedsWith({ elevatorIncidents: 400 }), flags, now: NOW, config }).railElevatorFeedFresh).toBe(false);
+    expect(enabledFeeds({ elevators: true })).toContain('elevatorIncidents');
+  });
+
   test('schedule health needs the flag and a loaded schedule', () => {
     const feeds = feedsWith({});
     expect(computeHealth({ feeds, flags: { railSchedule: true }, now: NOW, config, scheduleLoaded: { rail: false } }).railScheduleHealthy).toBe(false);
