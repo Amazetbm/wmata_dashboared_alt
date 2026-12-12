@@ -16,13 +16,19 @@ const ENABLED_FLAGS = {
 };
 const POLLER_ENABLED = process.env.POLLER_ENABLED !== 'false';
 
+function staleCheckHours() {
+  const n = parseInt(process.env.GTFS_STALE_CHECK_HOURS, 10);
+  return Number.isFinite(n) && n > 0 ? n : 24;
+}
+
 /**
  * Initialise the GTFS static schedule loader for the given mode.
  * Called once after MongoDB connects.  No-op when the feature flag is off.
  *
  * @param {'rail'|'bus'} [mode='rail']
+ * @param {{ now?: Date }} [opts]  injected clock for tests
  */
-async function init(mode = 'rail') {
+async function init(mode = 'rail', { now = new Date() } = {}) {
   const enabled = ENABLED_FLAGS[mode] ?? false;
   if (!enabled) return;
   if (!POLLER_ENABLED) {
@@ -77,9 +83,17 @@ async function init(mode = 'rail') {
     console.log(`[scheduleLoader] No active ${mode} GTFS version — triggering immediate load`);
     runLoad(mode).catch(err => console.error(`[scheduleLoader] Initial load (${mode}) failed:`, err.message));
   } else {
-    const ageHours = Math.round((Date.now() - active.loadedAt.getTime()) / 3600000);
-    const cronTime = mode === 'bus' ? '3:30 AM' : '3:00 AM';
-    console.log(`[scheduleLoader] Active ${mode} version present (feedDate=${active.feedDate}, age=${ageHours}h) — deferring to ${cronTime} cron`);
+    // The 3 AM cron only fires if the process is up at 3 AM. When the active version hasn't been
+    // checked against upstream recently, check now (non-forced: an unchanged feed is a no-op).
+    const checkedAt = active.lastCheckedAt ?? active.loadedAt;
+    const sinceCheckHours = (now.getTime() - checkedAt.getTime()) / 3600000;
+    if (sinceCheckHours > staleCheckHours()) {
+      console.log(`[scheduleLoader] Active ${mode} version (feedDate=${active.feedDate}) last checked ${Math.round(sinceCheckHours)}h ago — checking for a newer feed now`);
+      runLoad(mode).catch(err => console.error(`[scheduleLoader] Stale-check load (${mode}) failed:`, err.message));
+    } else {
+      const cronTime = mode === 'bus' ? '3:30 AM' : '3:00 AM';
+      console.log(`[scheduleLoader] Active ${mode} version present (feedDate=${active.feedDate}, last checked ${Math.round(sinceCheckHours)}h ago) — deferring to ${cronTime} cron`);
+    }
   }
 
   // Daily reload — rail at 3 AM ET, bus at 3:30 AM ET (staggered to avoid concurrent loads)

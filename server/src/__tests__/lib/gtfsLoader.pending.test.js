@@ -16,6 +16,7 @@ const GtfsTrip = require('../../models/GtfsTrip');
 const {
   loadGtfsStatic,
   activatePendingIfDue,
+  cleanupPreviousVersions,
   getBusMinStopTimes,
   computeActivateAt,
   DEFAULT_BUS_MIN_STOP_TIMES,
@@ -195,6 +196,46 @@ describe('hash check covers pending', () => {
     expect(res.pendingVersionId).toBeDefined();
     expect(res.pendingVersionId).not.toBe(first.pendingVersionId);
     expect(await GtfsVersion.countDocuments({ mode: 'bus', status: 'pending' })).toBe(1);
+  });
+});
+
+describe('activation demotes every other active version', () => {
+  it('newest old active → previous, older leftovers → stale, and cleanup deletes stale', async () => {
+    // Simulate the state Step 0 found: two versions of the mode both marked active
+    const older = await GtfsVersion.create({
+      feedHash: 'older', feedDate: '20261001', mode: 'bus', status: 'active',
+      loadedAt: new Date('2026-11-01T00:00:00Z'),
+    });
+    await GtfsTrip.create({ version: older._id, tripId: 'x', routeId: 'A11', serviceId: 'WD', directionId: 0 });
+    const newer = await GtfsVersion.create({
+      feedHash: 'newer', feedDate: '20261101', mode: 'bus', status: 'active',
+      loadedAt: new Date('2026-11-15T00:00:00Z'),
+    });
+
+    const { pendingVersionId } = await load({
+      zipBuffer: buildZip({ feedStart: NEW_FEED_START, tripPrefix: 'new' }),
+      now: PUBLISH_NOW,
+    });
+    await activatePendingIfDue('bus', { now: ACTIVATE_AT });
+
+    expect((await GtfsVersion.findById(pendingVersionId).lean()).status).toBe('active');
+    expect((await GtfsVersion.findById(newer._id).lean()).status).toBe('previous');
+    expect((await GtfsVersion.findById(older._id).lean()).status).toBe('stale');
+    expect(await GtfsVersion.countDocuments({ mode: 'bus', status: 'active' })).toBe(1);
+
+    await cleanupPreviousVersions('bus');
+    expect(await GtfsVersion.findById(older._id)).toBeNull();
+    expect(await GtfsTrip.countDocuments({ version: older._id })).toBe(0);
+  });
+
+  it('records lastCheckedAt on the active version when the feed is unchanged', async () => {
+    const zipBuffer = buildZip({ feedStart: OLD_FEED_START });
+    const { newVersionId } = await load({ zipBuffer, now: PUBLISH_NOW });
+    const checkAt = new Date('2026-12-07T08:00:00Z');
+
+    expect(await load({ zipBuffer, now: checkAt })).toEqual({ skipped: true });
+    const v = await GtfsVersion.findById(newVersionId).lean();
+    expect(v.lastCheckedAt.toISOString()).toBe(checkAt.toISOString());
   });
 });
 

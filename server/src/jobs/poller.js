@@ -755,7 +755,7 @@ async function fetchAndStore() {
 
         // Static schedule lookup — compute delaySeconds per trip (active + previous versions)
         const versions = await GtfsVersion.find(
-          { status: { $in: ['active', 'previous'] } },
+          { mode: 'rail', status: { $in: ['active', 'previous'] } },
           { _id: 1, status: 1, feedDate: 1 },
         ).lean();
         const matchableTrips = rawTrips.filter(t => t.refStopSequence != null);
