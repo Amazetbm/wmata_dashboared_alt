@@ -27,6 +27,7 @@ interface LiveScheduleResponse {
     canceled?: number;
     unscheduled?: number;
     added?: number;
+    inactive?: number;
   };
   lineSummaries: Array<{
     lineCode: string;
@@ -94,6 +95,7 @@ export async function scheduleAdherenceHandler(
         minor: s.minor,
         significant: s.significant,
         noPrediction: s.noPrediction,
+        inactive: s.inactive ?? null,
         onTimePct,
       },
       byLine,

@@ -80,6 +80,15 @@ describe('scheduleAdherenceHandler', () => {
     expect(rd.onTimePct).toBe(Math.round(25 / 38 * 100));
   });
 
+  it('passes through the inactive trip count, null when the API omits it', async () => {
+    const withInactive = { ...fixture, summary: { ...fixture.summary, inactive: 6 } };
+    const a = JSON.parse((await scheduleAdherenceHandler({}, jest.fn().mockResolvedValue(withInactive) as any)).content[0].text);
+    expect(a.summary.inactive).toBe(6);
+
+    const b = JSON.parse((await scheduleAdherenceHandler({}, jest.fn().mockResolvedValue(fixture) as any)).content[0].text);
+    expect(b.summary.inactive).toBeNull();
+  });
+
   it('returns isError when API returns 503', async () => {
     const fetcher = jest.fn().mockRejectedValue(new ApiError(503, 'GTFS_RAIL_TRIP_UPDATES is not enabled'));
     const result = await scheduleAdherenceHandler({}, fetcher as any);

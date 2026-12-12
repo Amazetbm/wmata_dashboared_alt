@@ -25,6 +25,7 @@ const lineSummarySchema = new mongoose.Schema({
   canceled:     { type: Number, default: 0 },
   unscheduled:  { type: Number, default: 0 },
   added:        { type: Number, default: 0 },
+  inactive:     { type: Number, default: 0 },  // SCHEDULED, no future stop update; not in total
 }, { _id: false });
 
 const scheduleAdherenceSnapshotSchema = new mongoose.Schema({
@@ -44,6 +45,7 @@ const scheduleAdherenceSnapshotSchema = new mongoose.Schema({
     canceled:     { type: Number, default: 0 },
     unscheduled:  { type: Number, default: 0 },
     added:        { type: Number, default: 0 },
+    inactive:     { type: Number, default: 0 },  // SCHEDULED, no future stop update; not in total
   },
   lineSummaries: [lineSummarySchema],
   trains:        [trainScheduleSchema],

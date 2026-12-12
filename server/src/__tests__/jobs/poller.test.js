@@ -4,7 +4,7 @@ const { MongoMemoryServer } = require('mongodb-memory-server');
 const mongoose = require('mongoose');
 
 const GtfsStopTime = require('../../models/GtfsStopTime');
-const { computeScheduleAdherence, lookupScheduledTimes } = require('../../jobs/poller');
+const { computeScheduleAdherence, partitionInactiveRailTrips, lookupScheduledTimes } = require('../../jobs/poller');
 
 // ── MongoDB setup (used by lookupScheduledTimes tests) ───────────────────────
 
@@ -132,6 +132,51 @@ test('degraded and coverageRate passed through to result', () => {
   const result = computeScheduleAdherence([], true, 0.72);
   expect(result.degraded).toBe(true);
   expect(result.coverageRate).toBe(0.72);
+});
+
+// ── Rail inactive bucket ─────────────────────────────────────────────────────
+
+describe('rail inactive bucket', () => {
+  test('partition: SCHEDULED trips with no future stop update are inactive; others stay active', () => {
+    const trips = [
+      { ...makeTrip({ tripId: 'a', lineCode: 'RD' }), refStopSequence: 5 },
+      { ...makeTrip({ tripId: 'b', lineCode: 'RD' }), refStopSequence: null },               // inactive
+      { ...makeTrip({ tripId: 'c', lineCode: 'BL', scheduleRelationship: null }), refStopSequence: null }, // inactive
+      { ...makeTrip({ tripId: 'd', lineCode: 'BL', scheduleRelationship: 3 }), refStopSequence: null },    // canceled stays
+      { ...makeTrip({ tripId: 'e', lineCode: null, scheduleRelationship: 2 }), refStopSequence: null },    // unscheduled stays
+    ];
+    const { activeTrips, inactiveByLine } = partitionInactiveRailTrips(trips);
+    expect(activeTrips.map(t => t.tripId)).toEqual(['a', 'd', 'e']);
+    expect(inactiveByLine).toEqual({ RD: 1, BL: 1 });
+  });
+
+  test('inactive trips are counted but excluded from total / noPrediction / on-time', () => {
+    const trips = [
+      { ...makeTrip({ lineCode: 'RD', delaySeconds: 30 }), refStopSequence: 4 },
+      { ...makeTrip({ lineCode: 'RD', delaySeconds: null }), refStopSequence: null },
+      { ...makeTrip({ lineCode: 'RD', delaySeconds: null }), refStopSequence: null },
+      { ...makeTrip({ lineCode: 'YL', delaySeconds: null }), refStopSequence: null },
+    ];
+    const { activeTrips, inactiveByLine } = partitionInactiveRailTrips(trips);
+    const result = computeScheduleAdherence(activeTrips, false, 1, { inactiveByLine });
+
+    expect(result.summary).toMatchObject({ total: 1, onTime: 1, noPrediction: 0, inactive: 3 });
+    const rd = result.lineSummaries.find(l => l.lineCode === 'RD');
+    expect(rd).toMatchObject({ total: 1, onTime: 1, noPrediction: 0, inactive: 2 });
+    // A line with only inactive trips still reports its count, with total 0
+    expect(result.lineSummaries.find(l => l.lineCode === 'YL')).toMatchObject({ total: 0, inactive: 1 });
+  });
+
+  test('without inactiveByLine, inactive is 0 (existing callers unchanged)', () => {
+    const result = computeScheduleAdherence([makeTrip({ delaySeconds: null })], false, 1);
+    expect(result.summary).toMatchObject({ total: 1, noPrediction: 1, inactive: 0 });
+  });
+
+  test('inactive trips with no lineCode count toward the summary only', () => {
+    const result = computeScheduleAdherence([], false, 1, { inactiveByLine: { null: 2 } });
+    expect(result.summary.inactive).toBe(2);
+    expect(result.lineSummaries).toEqual([]);
+  });
 });
 
 // ── Error isolation: TU block error does not prevent headway save ─────────────

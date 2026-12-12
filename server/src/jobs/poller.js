@@ -86,15 +86,21 @@ let busOccupancyAvailable  = null;
  *
  * summary.total counts SCHEDULED trips only.
  *
+ * rawTrips must NOT include inactive SCHEDULED trips (no future stop-time updates — not yet
+ * departed or already complete); pass their per-line counts via options.inactiveByLine.
+ * Inactive trips are reported as a count and excluded from total / noPrediction / on-time %.
+ *
  * @param {object[]} rawTrips    - decoded trips with trainId/vehicleId/delaySeconds/delayLabel/scheduleRelationship
  * @param {boolean}  degraded
  * @param {number}   coverageRate  - fraction [0,1] of trips matched to static schedule
+ * @param {object}   [options]
+ * @param {Record<string, number>} [options.inactiveByLine={}]  lineCode → inactive SCHEDULED trips
  * @returns {object}  Payload for ScheduleAdherenceSnapshot.create (minus snapshotAt/feedTimestamp)
  */
-function computeScheduleAdherence(rawTrips, degraded, coverageRate) {
+function computeScheduleAdherence(rawTrips, degraded, coverageRate, { inactiveByLine = {} } = {}) {
   const summary = {
     total: 0, early: 0, onTime: 0, minor: 0, significant: 0,
-    noPrediction: 0, canceled: 0, unscheduled: 0, added: 0,
+    noPrediction: 0, canceled: 0, unscheduled: 0, added: 0, inactive: 0,
   };
   const byLine  = {};
   const trainRecords = [];
@@ -104,10 +110,15 @@ function computeScheduleAdherence(rawTrips, degraded, coverageRate) {
       byLine[lineCode] = {
         lineCode,
         total: 0, early: 0, onTime: 0, minor: 0, significant: 0,
-        noPrediction: 0, canceled: 0, unscheduled: 0, added: 0,
+        noPrediction: 0, canceled: 0, unscheduled: 0, added: 0, inactive: 0,
       };
     }
     return byLine[lineCode];
+  }
+
+  for (const [lineCode, n] of Object.entries(inactiveByLine)) {
+    summary.inactive += n;
+    if (lineCode !== 'null') ensureLine(lineCode).inactive += n;
   }
 
   for (const trip of rawTrips) {
@@ -154,7 +165,7 @@ function computeScheduleAdherence(rawTrips, degraded, coverageRate) {
   }
 
   const withDelay = trainRecords.filter(t => t.delaySeconds !== null).length;
-  console.log(`[poller] Schedule adherence: ${summary.total} scheduled, ${withDelay} with delay, canceled=${summary.canceled}, degraded=${degraded}`);
+  console.log(`[poller] Schedule adherence: ${summary.total} scheduled (${summary.inactive} inactive), ${withDelay} with delay, canceled=${summary.canceled}, degraded=${degraded}`);
 
   return {
     summary,
@@ -163,6 +174,28 @@ function computeScheduleAdherence(rawTrips, degraded, coverageRate) {
     coverageRate,
     degraded,
   };
+}
+
+/**
+ * Split decoded rail trips into active trips and inactive SCHEDULED trips (no future
+ * stop-time update: not yet departed or already complete). Non-SCHEDULED trips are always
+ * active here — the decoder never gives them a reference stop. Mirrors the bus partition.
+ *
+ * @param {object[]} rawTrips
+ * @returns {{ activeTrips: object[], inactiveByLine: Record<string, number> }}
+ */
+function partitionInactiveRailTrips(rawTrips) {
+  const inactiveByLine = {};
+  const activeTrips = [];
+  for (const t of rawTrips) {
+    const sr = t.scheduleRelationship ?? 0;
+    if (sr === 0 && t.refStopSequence == null) {
+      inactiveByLine[t.lineCode] = (inactiveByLine[t.lineCode] || 0) + 1;
+    } else {
+      activeTrips.push(t);
+    }
+  }
+  return { activeTrips, inactiveByLine };
 }
 
 function computeAdherence(trainPositions, standardRoutes) {
@@ -815,7 +848,8 @@ async function fetchAndStore() {
 
           // Compute and persist schedule adherence snapshot
           try {
-            const sas = computeScheduleAdherence(rawTrips, degraded, matchRate);
+            const { activeTrips, inactiveByLine } = partitionInactiveRailTrips(rawTrips);
+            const sas = computeScheduleAdherence(activeTrips, degraded, matchRate, { inactiveByLine });
             await ScheduleAdherenceSnapshot.create({
               snapshotAt, feedTimestamp: tuFeedTs, ...sas, matchedActive, matchedPrevious,
             });
@@ -1008,4 +1042,4 @@ function startPolling() {
   wmataUsage.scheduleHourlyLog();
 }
 
-module.exports = { startPolling, fetchAndStore, computeScheduleAdherence, lookupScheduledTimes, computeBusScheduleAdherence, lookupBusScheduledTimes, lookupBusScheduledTimesV2, classifyBusDelay, selectCurrentTrips };
+module.exports = { startPolling, fetchAndStore, computeScheduleAdherence, partitionInactiveRailTrips, lookupScheduledTimes, computeBusScheduleAdherence, lookupBusScheduledTimes, lookupBusScheduledTimesV2, classifyBusDelay, selectCurrentTrips };

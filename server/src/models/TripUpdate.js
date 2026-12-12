@@ -9,6 +9,7 @@ const tripSchema = new mongoose.Schema({
   vehicleId:       { type: String, default: null },
   trainId:         { type: String, default: null }, // from VP join; null when not yet started
   startDate:       { type: String, default: null }, // YYYYMMDD, from trip.startDate
+  scheduleRelationship: { type: Number, default: null }, // 0 SCHEDULED, 1 ADDED, 2 UNSCHEDULED, 3 CANCELED
   refStopId:       { type: String, default: null },
   refStopSequence: { type: Number, default: null },
   refActualTime:   { type: Date,   default: null }, // Unix ts converted to Date

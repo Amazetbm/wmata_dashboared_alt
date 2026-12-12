@@ -103,9 +103,11 @@
           <span class="label significant">Significant {{ schedulePct(scheduleSummary().significant) }}%</span>
           <span class="label total">{{ scheduleSummary().total }} scheduled</span>
         </div>
-        <div class="summary-chips" *ngIf="canceledCount() > 0 || unscheduledCount() > 0">
+        <div class="summary-chips" *ngIf="canceledCount() > 0 || unscheduledCount() > 0 || inactiveCount() > 0">
           <span class="chip canceled"    *ngIf="canceledCount()    > 0">{{ canceledCount() }} canceled</span>
           <span class="chip unscheduled" *ngIf="unscheduledCount() > 0">{{ unscheduledCount() }} unscheduled</span>
+          <span class="chip inactive" *ngIf="inactiveCount() > 0"
+                title="Scheduled trips with no future stop-time updates (not yet departed or complete). Not counted in on-time %.">{{ inactiveCount() }} inactive</span>
         </div>
       </div>
 
