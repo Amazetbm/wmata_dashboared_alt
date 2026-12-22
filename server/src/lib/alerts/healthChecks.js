@@ -36,6 +36,34 @@ function isRailScheduleMatchHealthy(latest, now, railCfg) {
   return (latest.coverageRate ?? 0) >= railCfg.matchMinRate;
 }
 
+/** Human-readable reason per health check, for "not running because …" displays. */
+const CHECK_LABELS = {
+  railFeedFresh:            'Rail feeds are stale',
+  busFeedFresh:             'Bus feeds are stale',
+  railTripUpdatesFresh:     'Rail trip updates are stale',
+  busTripUpdatesFresh:      'Bus trip updates are stale',
+  railScheduleHealthy:      'No active rail schedule',
+  busScheduleHealthy:       'No active bus schedule',
+  railScheduleMatchHealthy: 'Rail schedule matching unhealthy',
+  railElevatorFeedFresh:    'Elevator outage feed is stale',
+};
+
+/**
+ * Health checks that are false only because their feature flag is off (not a fault).
+ * @param {object} flags
+ * @returns {string[]}
+ */
+function disabledChecks(flags = {}) {
+  const out = [];
+  if (!flags.railTripUpdates) out.push('railTripUpdatesFresh');
+  if (!flags.busTripUpdates)  out.push('busTripUpdatesFresh');
+  if (!flags.busTripUpdates && !flags.busVehiclePositions) out.push('busFeedFresh');
+  if (!flags.railSchedule) out.push('railScheduleHealthy', 'railScheduleMatchHealthy');
+  if (!flags.busSchedule)  out.push('busScheduleHealthy');
+  if (!flags.elevators)    out.push('railElevatorFeedFresh');
+  return out;
+}
+
 /**
  * Health checks used by the engine's `requires` mechanism. feed_stale uses the
  * same ageSec() so an alert and the suppression it causes can't disagree.
@@ -77,4 +105,4 @@ function computeHealth({ feeds, flags = {}, now, config, scheduleLoaded = {}, ra
   };
 }
 
-module.exports = { computeHealth, enabledFeeds, isRailScheduleMatchHealthy };
+module.exports = { computeHealth, enabledFeeds, isRailScheduleMatchHealthy, disabledChecks, CHECK_LABELS };

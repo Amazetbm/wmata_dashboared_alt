@@ -22,11 +22,28 @@ export interface Alert {
   dedupeKey: string;
 }
 
+/** A rule the engine skipped this cycle because a health check it requires is failing. */
+export interface SuppressedRule {
+  ruleId: string;
+  failedChecks: string[];
+  reasons: string[];
+}
+
+/** Alert engine status: when rules last ran and which can't run right now. */
+export interface AlertEngineStatus {
+  enabled: boolean;
+  evaluatedAt: string | null;
+  suppressed: SuppressedRule[];
+  disabled: string[];
+  errors: string[];
+}
+
 export interface AlertList {
   alerts: Alert[];
   page: number;
   limit: number;
   total: number;
+  engine?: AlertEngineStatus;
 }
 
 export interface AlertSeverityCounts {

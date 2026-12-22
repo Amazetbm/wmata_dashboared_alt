@@ -3,6 +3,9 @@ const mongoose = require('mongoose');
 const gtfsVersionSchema = new mongoose.Schema({
   feedHash:  { type: String, required: true },
   feedDate:  { type: String, required: true }, // "YYYYMMDD" from feed_info.txt feed_start_date
+  // "YYYYMMDD" feed_info.txt feed_end_date (null for versions loaded before 2026-12-22 —
+  // readers fall back to meta.serviceDateRange.end)
+  feedEndDate: { type: String, default: null },
   agencyTz:  { type: String, default: 'America/New_York' },
   mode:      { type: String, enum: ['rail', 'bus'], default: 'rail', required: true },
   status:    { type: String, enum: ['loading', 'pending', 'active', 'previous', 'stale'], default: 'loading' },

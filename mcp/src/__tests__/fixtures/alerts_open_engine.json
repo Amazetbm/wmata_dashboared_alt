@@ -1,0 +1,33 @@
+{
+  "alerts": [
+    {
+      "_id": "6b2a0000000000000000a001",
+      "type": "system.schedule_match_degraded",
+      "mode": "system",
+      "scope": { "kind": "system", "id": "schedule_match:rail" },
+      "severity": "critical",
+      "status": "open",
+      "title": "Rail schedule matching unavailable",
+      "message": "Rail trips can't be matched to the schedule: no active rail schedule version. Schedule-based alerts are not running.",
+      "details": { "mode": "rail", "matchRatePct": null, "matchableTrips": 112 },
+      "firstSeenAt": "2026-12-02T14:50:00.000Z",
+      "lastSeenAt": "2026-12-02T14:59:30.000Z",
+      "resolvedAt": null,
+      "count": 20,
+      "dedupeKey": "system.schedule_match_degraded:system:schedule_match:rail"
+    }
+  ],
+  "total": 1,
+  "page": 1,
+  "limit": 50,
+  "engine": {
+    "enabled": true,
+    "evaluatedAt": "2026-12-02T14:59:30.000Z",
+    "suppressed": [
+      { "ruleId": "rail.missed_trips", "failedChecks": ["railScheduleMatchHealthy"], "reasons": ["Rail schedule matching unhealthy"] },
+      { "ruleId": "rail.line_on_time", "failedChecks": ["railScheduleMatchHealthy"], "reasons": ["Rail schedule matching unhealthy"] }
+    ],
+    "disabled": [],
+    "errors": []
+  }
+}

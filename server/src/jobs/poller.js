@@ -85,6 +85,13 @@ const lastRail = {
 };
 
 /**
+ * Latest schedule-match result per mode for system.schedule_match_degraded:
+ * { snapshotAt, rate (0–1, or null when matching couldn't run), matchableTrips, reason? }.
+ * Only replaced when the trip-update feed was decoded, so a stale value means matching stopped.
+ */
+const lastScheduleMatch = { rail: null, bus: null };
+
+/**
  * Compute a schedule adherence snapshot from enriched trip objects
  * (after VP join and delay computation).  Pure function — no DB.
  *
@@ -821,6 +828,7 @@ async function fetchAndStore() {
           ).length;
           const matchRate = matchableTrips.length > 0 ? matchCount / matchableTrips.length : 0;
           const degraded  = matchRate < 0.80;
+          lastScheduleMatch.rail = { snapshotAt, rate: matchRate, matchableTrips: matchableTrips.length };
           if (degraded) {
             const unmatched = matchableTrips
               .filter(t => !schedMap.has(`${t.tripId}:${t.refStopSequence}`))
@@ -885,6 +893,14 @@ async function fetchAndStore() {
           // No GTFS static version available — save trips with null delays, skip adherence snapshot
           if (!versions.length) {
             console.warn('[poller] No active GTFS static version — skipping delay computation');
+            lastScheduleMatch.rail = {
+              snapshotAt, rate: null, matchableTrips: matchableTrips.length, reason: 'no active rail schedule version',
+            };
+          } else {
+            // Nothing to match (e.g. overnight, no trains): matching is fine, just idle. Recording
+            // it keeps system.schedule_match_degraded from reading silence as "matching stopped";
+            // the rule's min-trips guard ignores the vacuous rate.
+            lastScheduleMatch.rail = { snapshotAt, rate: 1, matchableTrips: 0 };
           }
           if (rawTrips.length) {
             await TripUpdate.create({ snapshotAt, feedTimestamp: tuFeedTs, trips: rawTrips });
@@ -935,6 +951,9 @@ async function fetchAndStore() {
             ? matchedTripIds.length / scheduledTripIds.length : 1;
         }
         const busDegraded = scheduleMatchRate < 0.80;
+        lastScheduleMatch.bus = busVersions.length
+          ? { snapshotAt, rate: scheduleMatchRate, matchableTrips: scheduledTripIds.length }
+          : { snapshotAt, rate: null, matchableTrips: scheduledTripIds.length, reason: 'no active bus schedule version' };
         if (busDegraded && scheduledTripIds.length > 0) {
           console.warn(`[poller] Bus scheduleMatchRate degraded: ${(scheduleMatchRate * 100).toFixed(1)}%`);
         }
@@ -1053,6 +1072,7 @@ async function fetchAndStore() {
         data: {
           trainPositions,
           rail: { ...lastRail, trips: railTripsThisCycle },
+          scheduleMatch: { ...lastScheduleMatch },
         },
       });
     } catch (err) {

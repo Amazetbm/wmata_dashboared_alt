@@ -31,6 +31,29 @@
       </div>
     </div>
 
+    @if (tab() === 'open' && !error()) {
+      @if (engineStaleMin() !== null) {
+        <div class="engine-warning" role="status">
+          Alert engine last ran {{ engineStaleMin() }} min ago — alerts below may be out of date.
+        </div>
+      } @else if (engineNotYetRun()) {
+        <div class="engine-warning" role="status">Alert engine hasn't run yet since the server started.</div>
+      }
+      @if (notRunning().length > 0) {
+        <div class="not-running" role="status">
+          <div class="not-running-title">Not running ({{ notRunning().length }})</div>
+          <ul>
+            @for (r of notRunning(); track r.ruleId) {
+              <li>
+                <span class="rule">{{ ruleLabel(r.ruleId) }}</span>
+                <span class="why">waiting on: {{ r.reasons.join(', ') }}</span>
+              </li>
+            }
+          </ul>
+        </div>
+      }
+    }
+
     <div class="alert-list">
       @if (error()) {
         <div class="state error">{{ error() }}</div>
@@ -38,7 +61,15 @@
         <div class="state loading">Loading alerts…</div>
       } @else if (alerts().length === 0) {
         <div class="state empty">
-          {{ tab() === 'open' ? 'No open alerts.' : 'No alerts resolved in the last 24 hours.' }}
+          @if (tab() === 'open') {
+            @if (notRunning().length > 0) {
+              No open alerts — but {{ notRunning().length }} {{ notRunning().length === 1 ? 'rule is' : 'rules are' }} not running.
+            } @else {
+              No open alerts.
+            }
+          } @else {
+            No alerts resolved in the last 24 hours.
+          }
         </div>
       } @else {
         @for (a of alerts(); track a._id) {

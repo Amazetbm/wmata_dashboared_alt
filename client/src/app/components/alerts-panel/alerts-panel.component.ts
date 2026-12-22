@@ -5,10 +5,12 @@ import { EMPTY, catchError, combineLatest, switchMap, timer } from 'rxjs';
 import { WmataService } from '../../services/wmata.service';
 import { MapCommandService, MapAction } from '../../services/map-command.service';
 import {
-  Alert, AlertList, AlertMode, AlertSeverity, AlertsService,
+  Alert, AlertEngineStatus, AlertList, AlertMode, AlertSeverity, AlertsService,
 } from '../../services/alerts.service';
 
 export const ALERTS_REFRESH_MS = 30_000;
+/** The engine runs every 30 s; older than this means it has stopped. */
+export const ENGINE_STALE_MS = 2 * 60_000;
 const RECENT_WINDOW_MS = 24 * 60 * 60 * 1000;
 
 type Tab = 'open' | 'recent';
@@ -42,6 +44,24 @@ export class AlertsPanelComponent {
   readonly error = signal<string | null>(null);
   readonly now = signal(new Date());
   readonly expanded = signal<ReadonlySet<string>>(new Set());
+  readonly engine = signal<AlertEngineStatus | null>(null);
+
+  /** Rules the engine is skipping because a health check they need is failing. */
+  readonly notRunning = computed(() => this.engine()?.suppressed ?? []);
+
+  /** Minutes since the engine last ran, when that is suspiciously long (else null). */
+  readonly engineStaleMin = computed(() => {
+    const at = this.engine()?.evaluatedAt;
+    if (!at) return null;
+    const ms = this.now().getTime() - new Date(at).getTime();
+    return ms > ENGINE_STALE_MS ? Math.floor(ms / 60_000) : null;
+  });
+
+  /** Engine enabled but has not evaluated since the server started. */
+  readonly engineNotYetRun = computed(() => {
+    const e = this.engine();
+    return !!e && e.enabled && !e.evaluatedAt;
+  });
 
   readonly modes: ModeFilter[] = ['all', 'rail', 'bus', 'system'];
   readonly severities: AlertSeverity[] = ['critical', 'warning', 'info'];
@@ -80,6 +100,7 @@ export class AlertsPanelComponent {
     ).subscribe((res: AlertList) => {
       this.alerts.set(res.alerts ?? []);
       this.total.set(res.total ?? 0);
+      this.engine.set(res.engine ?? null);
       this.now.set(new Date());
       this.error.set(null);
       this.loading.set(false);
@@ -112,6 +133,12 @@ export class AlertsPanelComponent {
 
   isExpanded(id: string): boolean {
     return this.expanded().has(id);
+  }
+
+  /** "rail.missed_trips" → "Rail missed trips". */
+  ruleLabel(ruleId: string): string {
+    const words = ruleId.replace(/[._]/g, ' ').trim();
+    return words ? words[0].toUpperCase() + words.slice(1) : ruleId;
   }
 
   scopeLabel(a: Alert): string {

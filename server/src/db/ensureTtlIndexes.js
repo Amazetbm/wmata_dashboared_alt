@@ -61,6 +61,10 @@ async function ensureTtlIndexes() {
   // Resolved alerts expire; open alerts have resolvedAt=null and never match a TTL.
   targets.push(['alerts', alertDays * 86400, 'resolvedAt']);
 
+  // GTFS static load attempt log (lastAttempt / lastSuccess, schedule_load_failed)
+  const attemptDays = parseInt(process.env.GTFS_LOAD_ATTEMPT_RETENTION_DAYS ?? '90', 10);
+  targets.push(['gtfsloadattempts', attemptDays * 86400, 'startedAt']);
+
   await Promise.all(
     targets.map(([name, secs, field]) =>
       ensureOneTtl(db, name, secs, field).catch(err =>

@@ -45,6 +45,22 @@ function loadRailConfig(env) {
 }
 
 /**
+ * Schedule-health thresholds for the system.schedule_* rules. See the ALERT_SCHEDULE_* block in
+ * .env.example.
+ */
+function loadScheduleConfig(env) {
+  return {
+    noSuccessHours:   floatOr(env.ALERT_SCHEDULE_NO_SUCCESS_HOURS, 30),
+    matchMinPct:      floatOr(env.ALERT_SCHEDULE_MATCH_MIN_PCT, 80),
+    matchMinTrips:    intOr(env.ALERT_SCHEDULE_MATCH_MIN_TRIPS, 20),
+    matchOpenCycles:  intOr(env.ALERT_SCHEDULE_MATCH_OPEN_CYCLES, 10),
+    matchMissingMin:  floatOr(env.ALERT_SCHEDULE_MATCH_MISSING_MIN, 5),
+    expiryWarnDays:   intOr(env.ALERT_SCHEDULE_EXPIRY_WARN_DAYS, 7),
+    expiryCritDays:   intOr(env.ALERT_SCHEDULE_EXPIRY_CRIT_DAYS, 2),
+  };
+}
+
+/**
  * Parse all alert settings from an env object. Tests pass their own env.
  * @param {object} [env=process.env]
  */
@@ -60,6 +76,7 @@ function loadConfig(env = process.env) {
     dashboardUrl:      env.ALERTS_DASHBOARD_URL || null,
     batchWindowSec:    intOr(env.ALERTS_BATCH_WINDOW_SEC, 60),
     rail:              loadRailConfig(env),
+    schedule:          loadScheduleConfig(env),
   };
 }
 

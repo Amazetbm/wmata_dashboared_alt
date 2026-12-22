@@ -42,7 +42,28 @@ describe('activeAlertsHandler', () => {
   it('returns an empty list when nothing is open', async () => {
     const fetcher = jest.fn().mockResolvedValue({ alerts: [], total: 0, page: 1, limit: 50 });
     const result = await activeAlertsHandler({}, fetcher as any, NOW);
-    expect(JSON.parse(result.content[0].text)).toEqual({ count: 0, alerts: [] });
+    expect(JSON.parse(result.content[0].text)).toEqual({ count: 0, alerts: [], notRunning: [] });
+  });
+
+  it('lists rules that cannot run (engine.suppressed) as notRunning', async () => {
+    const withEngine = require('./fixtures/alerts_open_engine.json');
+    const fetcher = jest.fn().mockResolvedValue(withEngine);
+    const data = JSON.parse((await activeAlertsHandler({}, fetcher as any, NOW)).content[0].text);
+    expect(data.alerts[0]).toMatchObject({
+      severity: 'critical', mode: 'system', scope: { kind: 'system', id: 'schedule_match:rail' },
+      title: 'Rail schedule matching unavailable', ageMin: 10,
+    });
+    expect(data.notRunning).toEqual([
+      { rule: 'rail.missed_trips', waitingOn: ['Rail schedule matching unhealthy'] },
+      { rule: 'rail.line_on_time', waitingOn: ['Rail schedule matching unhealthy'] },
+    ]);
+  });
+
+  it('a server response without engine status still works (notRunning empty)', async () => {
+    const fetcher = jest.fn().mockResolvedValue(fixture); // pre-engine fixture shape
+    const data = JSON.parse((await activeAlertsHandler({}, fetcher as any, NOW)).content[0].text);
+    expect(data.count).toBe(2);
+    expect(data.notRunning).toEqual([]);
   });
 
   it('returns isError with a clear message when alerts are disabled (503)', async () => {
