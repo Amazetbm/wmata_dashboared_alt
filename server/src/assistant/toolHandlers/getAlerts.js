@@ -1,6 +1,7 @@
 'use strict';
 const Alert = require('../../models/Alert');
 const { SEVERITIES, severityRank } = require('../../lib/alerts/config');
+const { getEngineStatus } = require('../../lib/alerts');
 
 const MODES = ['rail', 'bus', 'system'];
 const TOOL_LIMIT = 25;
@@ -68,10 +69,14 @@ async function getAlertsTool({ status = 'open', mode, severity } = {}, now = new
     severity: SEVERITIES.includes(severity) ? severity : undefined,
     limit: TOOL_LIMIT,
   });
+  const engine = getEngineStatus();
   return {
     enabled: true,
     status: st,
     total,
+    // Rules that can't run right now (and why) — no open alerts doesn't mean all clear
+    notRunning: engine.suppressed.map(s => ({ rule: s.ruleId, waitingOn: s.reasons })),
+    ...(engine.evaluatedAt ? {} : { engineNotYetRun: true }),
     alerts: alerts.map(a => ({
       severity: a.severity,
       mode: a.mode,

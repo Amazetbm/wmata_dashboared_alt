@@ -20,6 +20,7 @@ const GtfsVersion = require('../../models/GtfsVersion');
 const GtfsStop = require('../../models/GtfsStop');
 const GtfsRoute = require('../../models/GtfsRoute');
 const GtfsCalendar = require('../../models/GtfsCalendar');
+const GtfsLoadAttempt = require('../../models/GtfsLoadAttempt');
 const { loadGtfsStatic, computeAndStoreMeta } = require('../../lib/gtfsStatic/loader');
 
 // ---- Fixture data (same as schedule.test.js) ----
@@ -372,6 +373,27 @@ describe('bus object in GET /api/schedule/status', () => {
     const res = await request(app).get('/api/schedule/status');
     expect(res.status).toBe(200);
     expect(res.body.bus).toHaveProperty('pending', null);
+  });
+
+  it('status exposes lastAttempt / lastSuccess / feedEndDate per mode', async () => {
+    const t = ms => new Date(Date.UTC(2026, 11, 22, 12, 0, 0) + ms);
+    await GtfsLoadAttempt.create([
+      { mode: 'bus', trigger: 'cron', startedAt: t(0), finishedAt: t(30e3), outcome: 'activated', durationSec: 30 },
+      { mode: 'bus', trigger: 'catchup', startedAt: t(3600e3), finishedAt: t(3605e3), outcome: 'failed',
+        reason: 'Request failed with status code 429', step: 'download' },
+    ]);
+    try {
+      const res = await request(app).get('/api/schedule/status');
+      expect(res.status).toBe(200);
+      expect(res.body.bus.lastAttempt).toMatchObject({ trigger: 'catchup', outcome: 'failed', reason: 'Request failed with status code 429', step: 'download' });
+      expect(res.body.bus.lastSuccess).toMatchObject({ trigger: 'cron', outcome: 'activated', durationSec: 30 });
+      expect(res.body.bus.feedEndDate).toBe('2027-03-27'); // pre-feedEndDate version → falls back to meta range
+      // Rail fixture was loaded through loadGtfsStatic in beforeAll, so its attempt is logged
+      expect(res.body.lastSuccess).toMatchObject({ outcome: 'activated' });
+      expect(res.body.feedEndDate).toBe('2026-11-06');
+    } finally {
+      await GtfsLoadAttempt.deleteMany({ mode: 'bus' });
+    }
   });
 
   it('bus.coversToday follows calendar.txt (no calendar_dates additions needed)', async () => {

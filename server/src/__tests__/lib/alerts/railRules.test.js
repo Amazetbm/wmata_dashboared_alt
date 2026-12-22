@@ -316,10 +316,12 @@ describe('rail.elevator_outage', () => {
 });
 
 describe('rule registry', () => {
-  test('registers feed_stale plus the five rail rules with unique ids', () => {
+  test('registers feed_stale, the three schedule-health rules and the five rail rules with unique ids', () => {
     const ids = buildRules(config).map(r => r.id);
     expect(ids).toEqual([
-      'system.feed_stale', 'rail.missed_trips', 'rail.canceled_trips',
+      'system.feed_stale',
+      'system.schedule_load_failed', 'system.schedule_match_degraded', 'system.schedule_expiring',
+      'rail.missed_trips', 'rail.canceled_trips',
       'rail.line_on_time', 'rail.bunching_gap', 'rail.elevator_outage',
     ]);
   });

@@ -4,9 +4,11 @@ import apiFetch, { ApiError, type Fetcher } from '../client.js';
 
 const DESCRIPTION =
   'Anything wrong right now? Lists open WMATA dashboard alerts: problems confirmed ' +
-  'over several 30 s polling cycles (e.g. a stale data feed). Each alert has severity ' +
-  '(info/warning/critical), mode (rail/bus/system), scope {kind, id} (line, route, station, ' +
-  'or system), title, message, and ageMin. Up to 50, newest first. Optional mode and severity filters.';
+  'over several 30 s polling cycles (stale feeds, schedule load/expiry/matching, missed trips). ' +
+  'Each alert has severity (info/warning/critical), mode (rail/bus/system), scope {kind, id} ' +
+  '(line, route, station, or system), title, message, and ageMin. notRunning lists checks that ' +
+  "can't run right now, so no alerts isn't necessarily all clear. Up to 50, newest first. " +
+  'Optional mode and severity filters.';
 
 const MODE_ENUM = z.enum(['rail', 'bus', 'system']);
 const SEVERITY_ENUM = z.enum(['info', 'warning', 'critical']);
@@ -22,11 +24,17 @@ interface AlertDoc {
   lastSeenAt: string;
 }
 
+interface EngineStatus {
+  evaluatedAt: string | null;
+  suppressed?: { ruleId: string; failedChecks: string[]; reasons: string[] }[];
+}
+
 interface AlertsResponse {
   alerts: AlertDoc[];
   total: number;
   page: number;
   limit: number;
+  engine?: EngineStatus;
 }
 
 export async function activeAlertsHandler(
@@ -52,6 +60,8 @@ export async function activeAlertsHandler(
         since: a.firstSeenAt,
         ageMin: Math.round((nowMs - new Date(a.firstSeenAt).getTime()) / 60000),
       })),
+      // Rules suppressed by a failing health check; absent on servers without engine status
+      notRunning: (data.engine?.suppressed ?? []).map(s => ({ rule: s.ruleId, waitingOn: s.reasons })),
     };
     return { content: [{ type: 'text' as const, text: JSON.stringify(result) }] };
   } catch (err) {

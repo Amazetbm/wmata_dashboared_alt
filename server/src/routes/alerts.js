@@ -4,6 +4,7 @@ const mongoose = require('mongoose');
 const Alert = require('../models/Alert');
 const { getAlerts, getAlertSummary, MODES } = require('../assistant/toolHandlers/getAlerts');
 const { SEVERITIES } = require('../lib/alerts/config');
+const { getEngineStatus } = require('../lib/alerts');
 
 const ALERTS_ENABLED = process.env.ALERTS_ENABLED === 'true';
 const MAX_LIMIT = 200;
@@ -16,7 +17,7 @@ router.use((_req, res, next) => {
 // Open-alert counts by mode and severity — declared before /:id
 router.get('/summary', async (_req, res) => {
   try {
-    res.json(await getAlertSummary(new Date()));
+    res.json({ ...(await getAlertSummary(new Date())), engine: getEngineStatus() });
   } catch (err) {
     res.status(500).json({ error: err.message });
   }
@@ -47,12 +48,14 @@ router.get('/', async (req, res) => {
     return res.status(400).json({ error: `limit must be an integer between 1 and ${MAX_LIMIT}` });
 
   try {
-    res.json(await getAlerts({
+    const list = await getAlerts({
       status, mode, severity,
       from: fromDate ?? undefined,
       to:   toDate   ?? undefined,
       page, limit,
-    }));
+    });
+    // engine: which rules can't run right now — so "no alerts" can't hide "alerts can't run"
+    res.json({ ...list, engine: getEngineStatus() });
   } catch (err) {
     res.status(500).json({ error: err.message });
   }

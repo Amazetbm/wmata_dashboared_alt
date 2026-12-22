@@ -1,6 +1,10 @@
 'use strict';
 
 const crypto = require('crypto');
+const fs = require('fs');
+const os = require('os');
+const path = require('path');
+const { pipeline } = require('stream/promises');
 const axios = require('axios');
 const unzipper = require('unzipper');
 const { parse: csvParse } = require('csv-parse');
@@ -15,6 +19,7 @@ const GtfsCalendarDate = require('../../models/GtfsCalendarDate');
 const GtfsTrip = require('../../models/GtfsTrip');
 const GtfsStopTime = require('../../models/GtfsStopTime');
 const { getServiceSummary } = require('./serviceCalendar');
+const { startAttempt, finishAttempt } = require('./loadAttempts');
 
 const FEED_URLS = {
   rail: 'https://api.wmata.com/gtfs/rail-gtfs-static.zip',
@@ -340,17 +345,26 @@ async function cleanupPreviousVersions(mode = 'rail') {
  * Performs a versioned swap so readers always see consistent data.
  * Safe to call on startup and daily — skips if feed hash is unchanged.
  *
+ * Every call (except one rejected by the in-progress guard) is recorded as a GtfsLoadAttempt,
+ * and is bounded by GTFS_LOAD_TIMEOUT_MIN: on timeout the load is aborted, the attempt is
+ * marked failed, the partial version is discarded and the active version stays in place.
+ *
  * @param {object} [opts]
  * @param {string} [opts.mode]        'rail' (default) or 'bus'
+ * @param {string} [opts.trigger]     'startup'|'cron'|'catchup'|'manual'|'force-env' (attempt log)
  * @param {string} [opts.apiKey]      WMATA API key (defaults to process.env.WMATA_API_KEY)
  * @param {Buffer} [opts.zipBuffer]   pre-loaded zip bytes (for testing)
  * @param {boolean} [opts.force]      bypass hash-based skip; always reload
  * @param {number}  [opts.minStations] minimum station codes for validation (rail default 95)
  * @param {number}  [opts.minStopTimeCount] explicit stop_times minimum (overrides the relative rule)
  * @param {number}  [opts.minStopTimeFloor] stop_times floor when no active version exists
+ * @param {number}  [opts.timeoutMs]  load timeout (default GTFS_LOAD_TIMEOUT_MIN, 20 min)
+ * @param {number[]} [opts.retryDelaysMs] download retry backoff (default [5000, 20000])
+ * @param {Function} [opts.onStep]    test hook: awaited at each step with (step, signal)
  * @param {Date}    [opts.now]        injected clock (defaults to the current time)
  * @returns {Promise<{skipped?: boolean, newVersionId?: string, pendingVersionId?: string, activateAt?: Date}>}
- * @throws {Error} with code 'LOAD_IN_PROGRESS' if a load for the same mode is already running
+ * @throws {Error} code 'LOAD_IN_PROGRESS' if a load for the same mode is already running;
+ *                 code 'LOAD_TIMEOUT' if the load exceeded its timeout
  */
 function loadGtfsStatic(opts = {}) {
   const mode = opts.mode || 'rail';
@@ -359,7 +373,7 @@ function loadGtfsStatic(opts = {}) {
     err.code = 'LOAD_IN_PROGRESS';
     return Promise.reject(err);
   }
-  const run = loadGtfsStaticUnguarded(opts).finally(() => loadsInFlight.delete(mode));
+  const run = runRecordedLoad({ ...opts, mode }).finally(() => loadsInFlight.delete(mode));
   loadsInFlight.set(mode, run);
   return run;
 }
@@ -376,133 +390,296 @@ function isLoadInProgress(mode = 'rail') {
   return loadsInFlight.has(mode);
 }
 
+const DEFAULT_LOAD_TIMEOUT_MIN = 20;
+
+/** GTFS_LOAD_TIMEOUT_MIN (positive number, minutes) → ms; invalid/missing → 20 min. */
+function getLoadTimeoutMs(env = process.env) {
+  const n = parseFloat(env.GTFS_LOAD_TIMEOUT_MIN);
+  return (Number.isFinite(n) && n > 0 ? n : DEFAULT_LOAD_TIMEOUT_MIN) * 60000;
+}
+
+/** Wraps one load with its attempt record and timeout. The in-flight guard is held by the caller. */
+async function runRecordedLoad(opts) {
+  const mode = opts.mode;
+  const startedAt = opts.now ?? new Date();
+  const wallStart = Date.now();
+  const progress = { step: 'starting', counts: {}, versionId: null, feedDate: null, feedEndDate: null, feedVersion: null, peakRssMB: null };
+  const attemptId = await startAttempt({ mode, trigger: opts.trigger ?? 'manual', startedAt });
+  const finishedAt = () => new Date(startedAt.getTime() + (Date.now() - wallStart));
+
+  const timeoutMs = opts.timeoutMs ?? getLoadTimeoutMs();
+  const controller = new AbortController();
+  let timedOut = false;
+  const timer = setTimeout(() => {
+    timedOut = true;
+    const err = new Error(`load timed out after ${formatMinutes(timeoutMs)}`);
+    err.code = 'LOAD_TIMEOUT';
+    console.error(`[gtfs-static] ${mode} load timed out after ${formatMinutes(timeoutMs)} at step "${progress.step}" — aborting`);
+    controller.abort(err);
+  }, timeoutMs);
+  timer.unref?.();
+
+  try {
+    // Resolves or rejects only once the aborted work has actually stopped, so the in-flight
+    // guard (released by the caller) can't let a retry overlap it.
+    const result = await loadGtfsStaticUnguarded({ ...opts, signal: controller.signal, progress });
+    const outcome = result.skipped ? 'skipped-same-hash' : result.pendingVersionId ? 'pending' : 'activated';
+    await finishAttempt(attemptId, { outcome, finishedAt: finishedAt(), startedAt, progress });
+    return result;
+  } catch (err) {
+    const reason = timedOut
+      ? `timeout after ${formatMinutes(timeoutMs)} (at ${progress.step})`
+      : String(err.message || err).replace(/^\[gtfs-static\]\s*/, '');
+    // Timed out: drop the partial version now. Other failures keep the existing behaviour —
+    // the version stays 'loading' and the next load's orphan sweep removes it.
+    if (timedOut && progress.versionId) await discardFailedVersion(progress.versionId, mode);
+    await finishAttempt(attemptId, { outcome: 'failed', reason, finishedAt: finishedAt(), startedAt, progress });
+    if (timedOut && err.code !== 'LOAD_TIMEOUT') {
+      const e = new Error(`[gtfs-static] ${mode} load ${reason}`);
+      e.code = 'LOAD_TIMEOUT';
+      throw e;
+    }
+    throw err;
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+const formatMinutes = ms => (ms >= 60000 ? `${+(ms / 60000).toFixed(1)} min` : `${+(ms / 1000).toFixed(2)} s`);
+
+/**
+ * A failed load's version never activated (activation is the last step). Mark it stale and
+ * drop its rows now instead of leaving ~500k stop_times until the next load's orphan sweep.
+ */
+async function discardFailedVersion(versionId, mode) {
+  try {
+    const res = await GtfsVersion.updateOne({ _id: versionId, status: 'loading' }, { $set: { status: 'stale' } });
+    if (res.modifiedCount) {
+      await deleteVersionData(versionId);
+      await GtfsVersion.deleteOne({ _id: versionId, status: 'stale' });
+      console.log(`[gtfs-static] Discarded partial ${mode} version ${versionId}`);
+    }
+  } catch (err) {
+    console.error(`[gtfs-static] could not discard partial ${mode} version ${versionId}: ${err.message}`);
+  }
+}
+
+/** Throws the abort reason if the load was aborted (timeout). */
+function throwIfAborted(signal) {
+  if (signal?.aborted) throw signal.reason ?? new Error('aborted');
+}
+
+/** setTimeout as a promise that rejects early when the signal aborts. */
+function abortableDelay(ms, signal) {
+  return new Promise((resolve, reject) => {
+    throwIfAborted(signal);
+    const t = setTimeout(() => { signal?.removeEventListener('abort', onAbort); resolve(); }, ms);
+    const onAbort = () => { clearTimeout(t); reject(signal.reason); };
+    signal?.addEventListener('abort', onAbort, { once: true });
+  });
+}
+
+/** Transient network failures worth retrying (no HTTP response). */
+const RETRYABLE_NET_CODES = new Set(['ECONNRESET', 'ETIMEDOUT', 'ECONNABORTED', 'ECONNREFUSED', 'ENOTFOUND', 'EAI_AGAIN', 'EPIPE']);
+
+/** 429 (WMATA burst rate limit), 5xx, or a known transient network error. */
+const RETRYABLE = err => {
+  const status = err.response?.status;
+  if (status === 429 || (status >= 500 && status < 600)) return true;
+  return !err.response && RETRYABLE_NET_CODES.has(err.code);
+};
+
+/**
+ * Stream the feed zip to a temp file, hashing as it arrives (no full copy in memory).
+ * Retries 429 / 5xx / network errors with backoff (WMATA rate-limits bursts).
+ *
+ * @returns {Promise<{ path: string, hash: string, bytes: number }>}
+ */
+async function downloadZip({ url, apiKey, mode, signal, retryDelaysMs = [5000, 20000] }) {
+  const tmpPath = path.join(os.tmpdir(), `gtfs-${mode}-${process.pid}-${Date.now()}.zip`);
+  for (let attempt = 0; ; attempt++) {
+    throwIfAborted(signal);
+    try {
+      const resp = await axios.get(url, {
+        headers: { api_key: apiKey },
+        responseType: 'stream',
+        timeout: 60000,
+        signal,
+      });
+      const hash = crypto.createHash('sha256');
+      let bytes = 0;
+      resp.data.on('data', chunk => { hash.update(chunk); bytes += chunk.length; });
+      await pipeline(resp.data, fs.createWriteStream(tmpPath), { signal });
+      return { path: tmpPath, hash: hash.digest('hex'), bytes };
+    } catch (err) {
+      await fs.promises.rm(tmpPath, { force: true }).catch(() => {});
+      if (signal?.aborted) throw signal.reason;
+      const delay = retryDelaysMs[attempt];
+      if (delay == null || !RETRYABLE(err)) throw err;
+      const status = err.response?.status ?? err.code ?? 'network error';
+      console.warn(`[gtfs-static] ${mode} download failed (${status}) — retry ${attempt + 1}/${retryDelaysMs.length} in ${delay / 1000}s`);
+      await abortableDelay(delay, signal);
+    }
+  }
+}
+
 async function loadGtfsStaticUnguarded(opts = {}) {
   const now    = opts.now ?? new Date();
   const mode   = opts.mode || 'rail';
   const apiKey = opts.apiKey || process.env.WMATA_API_KEY;
   const feedUrl = FEED_URLS[mode];
+  const signal = opts.signal ?? null;
+  const progress = opts.progress ?? { counts: {} };
 
-  // --- Step 1: Get zip bytes ---
-  let buf;
+  /** Record the step, stop if aborted, and run the test hook. */
+  const step = async name => {
+    progress.step = name;
+    throwIfAborted(signal);
+    if (opts.onStep) await opts.onStep(name, signal);
+    throwIfAborted(signal);
+  };
+
+  // --- Step 1: Get zip bytes (streamed to a temp file) ---
+  await step('download');
+  let feedHash;
+  let zipPath = null;
   if (opts.zipBuffer) {
-    buf = opts.zipBuffer;
+    feedHash = crypto.createHash('sha256').update(opts.zipBuffer).digest('hex');
   } else {
     console.log(`[gtfs-static] Downloading ${mode}-gtfs-static.zip…`);
-    const resp = await axios.get(feedUrl, {
-      headers: { api_key: apiKey },
-      responseType: 'arraybuffer',
-      timeout: 60000,
-    });
-    buf = Buffer.from(resp.data);
-    console.log(`[gtfs-static] Downloaded ${(buf.length / 1024 / 1024).toFixed(1)} MB`);
+    const dl = await downloadZip({ url: feedUrl, apiKey, mode, signal, retryDelaysMs: opts.retryDelaysMs });
+    zipPath = dl.path;
+    feedHash = dl.hash;
+    console.log(`[gtfs-static] Downloaded ${(dl.bytes / 1024 / 1024).toFixed(1)} MB`);
   }
 
-  // --- Step 2: Hash check (skip if unchanged, unless force=true) ---
-  const feedHash = crypto.createHash('sha256').update(buf).digest('hex');
-  if (!opts.force) {
-    const existing = await GtfsVersion.findOne({ feedHash, status: { $in: ['active', 'pending'] }, mode });
-    if (existing) {
-      console.log(`[gtfs-static] ${mode} feed unchanged (matches ${existing.status} version ${existing._id}) — skipping reload`);
-      // Record the check so startup doesn't re-download an unchanged feed on every restart
-      await GtfsVersion.updateMany({ mode, status: 'active' }, { $set: { lastCheckedAt: now } });
-      return { skipped: true };
-    }
-  }
-
-  // Clean up expired previous versions before starting a new load
-  await cleanupPreviousVersions(mode);
-
-  // Clean up any orphaned 'loading' versions from previous crashed runs
-  const orphans = await GtfsVersion.find({ status: 'loading', mode });
-  for (const orphan of orphans) {
-    console.log(`[gtfs-static] Cleaning up orphaned loading ${mode} version ${orphan._id}`);
-    await deleteVersionData(orphan._id);
-    await GtfsVersion.deleteOne({ _id: orphan._id });
-  }
-
-  // --- Step 3: Insert new version doc ---
-  const loadStartMs = Date.now();
   const rss = startRssSampler();
-  const dir = await unzipper.Open.buffer(buf);
-  const feedInfoFile = dir.files.find(f => f.path === 'feed_info.txt');
-  let feedDate = '';
-  let feedEndDate = '';
-  let feedVersionStr = '';
-  let agencyTz = 'America/New_York';
-  if (feedInfoFile) {
-    const [info] = await parseFile(feedInfoFile);
-    feedDate = info?.feed_start_date || '';
-    feedEndDate = info?.feed_end_date || '';
-    feedVersionStr = info?.feed_version || '';
-  }
-  const agencyFile = dir.files.find(f => f.path === 'agency.txt');
-  if (agencyFile) {
-    const [agency] = await parseFile(agencyFile);
-    agencyTz = agency?.agency_timezone || 'America/New_York';
-  }
-
-  const versionDoc = await GtfsVersion.create({
-    feedHash, feedDate, agencyTz, mode, status: 'loading', loadedAt: new Date(),
-  });
-  const versionId = versionDoc._id;
-  console.log(`[gtfs-static] New ${mode} version ${versionId} (feedDate=${feedDate})`);
-
   try {
-    // --- Step 4: Parse and insert each file ---
-    await loadRoutes(dir, versionId, mode);
-    await loadStops(dir, versionId, mode);
-    await loadCalendar(dir, versionId, mode);
-    await loadCalendarDates(dir, versionId);
-    const tripRoutes = await loadTrips(dir, versionId);
-    if (mode === 'bus') {
-      await loadBusStopTimes(dir, versionId, tripRoutes);
-    } else {
-      await loadStopTimes(dir, versionId);
-    }
-
-    // --- Step 5: Validate and compute meta (before activation) ---
-    const { startsInFuture } = await validateBeforeActivation(versionId, {
-      mode,
-      minStations:      opts.minStations,
-      minRoutes:        opts.minRoutes,
-      minStopTimeCount: opts.minStopTimeCount,
-      minStopTimeFloor: opts.minStopTimeFloor,
-      feedDate,
-      feedEndDate,
-      now,
-    });
-    await computeAndStoreMeta(versionId, feedVersionStr, mode);
-
-    const durationSec = ((Date.now() - loadStartMs) / 1000).toFixed(1);
-    const { peakMB, baselineMB } = rss.stop();
-    console.log(`[gtfs-static] ${mode} load complete in ${durationSec}s, peak RSS ${peakMB} MB (baseline ${baselineMB} MB)`);
-
-    // --- Step 6 (future-dated bus feed): keep as pending until feed_start_date 00:00 ET ---
-    if (startsInFuture) {
-      const activateAt = computeActivateAt(feedDate);
-      await GtfsVersion.updateOne({ _id: versionId }, { $set: { status: 'pending', activateAt } });
-      console.log(`[gtfs-static] ${mode} version ${versionId} is pending (feedDate=${feedDate}, activateAt=${activateAt.toISOString()})`);
-
-      // At most one pending per mode — drop older ones only now that the new one validated
-      const stalePending = await GtfsVersion.find({ status: 'pending', mode, _id: { $ne: versionId } });
-      for (const old of stalePending) {
-        console.log(`[gtfs-static] Replacing older pending ${mode} version ${old._id} (feedDate=${old.feedDate})`);
-        await deleteVersionData(old._id);
-        await GtfsVersion.deleteOne({ _id: old._id });
+    // --- Step 2: Hash check (skip if unchanged, unless force=true) ---
+    await step('hash-check');
+    if (!opts.force) {
+      const existing = await GtfsVersion.findOne({ feedHash, status: { $in: ['active', 'pending'] }, mode });
+      if (existing) {
+        console.log(`[gtfs-static] ${mode} feed unchanged (matches ${existing.status} version ${existing._id}) — skipping reload`);
+        // Record the check so startup doesn't re-download an unchanged feed on every restart
+        await GtfsVersion.updateMany({ mode, status: 'active' }, { $set: { lastCheckedAt: now } });
+        progress.feedDate = existing.feedDate;
+        progress.feedEndDate = existing.feedEndDate ?? existing.meta?.serviceDateRange?.end ?? null;
+        progress.feedVersion = existing.meta?.feedVersion ?? null;
+        return { skipped: true };
       }
-      return { pendingVersionId: versionId.toString(), activateAt };
     }
 
-    // --- Step 6: Activate new version, demote old active to previous ---
-    await activateVersion(versionId, mode, now);
+    // Clean up expired previous versions before starting a new load
+    await step('cleanup');
+    await cleanupPreviousVersions(mode);
 
-    return { newVersionId: versionId.toString() };
-  } catch (err) {
-    // Leave as 'loading' so next startup cleans it up
-    console.error(`[gtfs-static] ${mode} load failed:`, err.message);
-    throw err;
+    // Clean up any orphaned 'loading' versions from previous crashed runs
+    const orphans = await GtfsVersion.find({ status: 'loading', mode });
+    for (const orphan of orphans) {
+      console.log(`[gtfs-static] Cleaning up orphaned loading ${mode} version ${orphan._id}`);
+      await deleteVersionData(orphan._id);
+      await GtfsVersion.deleteOne({ _id: orphan._id });
+    }
+
+    // --- Step 3: Insert new version doc ---
+    await step('open-zip');
+    const loadStartMs = Date.now();
+    const dir = zipPath ? await unzipper.Open.file(zipPath) : await unzipper.Open.buffer(opts.zipBuffer);
+    const feedInfoFile = dir.files.find(f => f.path === 'feed_info.txt');
+    let feedDate = '';
+    let feedEndDate = '';
+    let feedVersionStr = '';
+    let agencyTz = 'America/New_York';
+    if (feedInfoFile) {
+      const [info] = await parseFile(feedInfoFile);
+      feedDate = info?.feed_start_date || '';
+      feedEndDate = info?.feed_end_date || '';
+      feedVersionStr = info?.feed_version || '';
+    }
+    const agencyFile = dir.files.find(f => f.path === 'agency.txt');
+    if (agencyFile) {
+      const [agency] = await parseFile(agencyFile);
+      agencyTz = agency?.agency_timezone || 'America/New_York';
+    }
+    Object.assign(progress, { feedDate, feedEndDate, feedVersion: feedVersionStr });
+
+    const versionDoc = await GtfsVersion.create({
+      feedHash, feedDate, feedEndDate: feedEndDate || null, agencyTz, mode, status: 'loading', loadedAt: new Date(),
+    });
+    const versionId = versionDoc._id;
+    progress.versionId = versionId;
+    console.log(`[gtfs-static] New ${mode} version ${versionId} (feedDate=${feedDate}, feedEndDate=${feedEndDate || '—'})`);
+
+    try {
+      // --- Step 4: Parse and insert each file (streamed, batched) ---
+      const c = progress.counts;
+      await step('routes');         c.routes = await loadRoutes(dir, versionId, mode);
+      await step('stops');          c.stops = await loadStops(dir, versionId, mode, signal);
+      await step('calendar');       c.calendar = await loadCalendar(dir, versionId, mode);
+      await step('calendar_dates'); c.calendarDates = await loadCalendarDates(dir, versionId, signal);
+      await step('trips');
+      const { count: tripCount, tripRoutes } = await loadTrips(dir, versionId, signal);
+      c.trips = tripCount;
+      await step('stop_times');
+      c.stopTimes = mode === 'bus'
+        ? await loadBusStopTimes(dir, versionId, tripRoutes, signal)
+        : await loadStopTimes(dir, versionId, signal);
+
+      // --- Step 5: Validate and compute meta (before activation) ---
+      await step('validate');
+      const { startsInFuture } = await validateBeforeActivation(versionId, {
+        mode,
+        minStations:      opts.minStations,
+        minRoutes:        opts.minRoutes,
+        minStopTimeCount: opts.minStopTimeCount,
+        minStopTimeFloor: opts.minStopTimeFloor,
+        feedDate,
+        feedEndDate,
+        now,
+      });
+      await step('meta');
+      await computeAndStoreMeta(versionId, feedVersionStr, mode);
+
+      const durationSec = ((Date.now() - loadStartMs) / 1000).toFixed(1);
+      const { peakMB, baselineMB } = rss.stop();
+      progress.peakRssMB = peakMB;
+      console.log(`[gtfs-static] ${mode} load complete in ${durationSec}s, peak RSS ${peakMB} MB (baseline ${baselineMB} MB)`);
+
+      // Last abort check: nothing after this point may be skipped half-way, and a timed-out
+      // load must never activate.
+      await step('activate');
+
+      // --- Step 6 (future-dated bus feed): keep as pending until feed_start_date 00:00 ET ---
+      if (startsInFuture) {
+        const activateAt = computeActivateAt(feedDate);
+        await GtfsVersion.updateOne({ _id: versionId }, { $set: { status: 'pending', activateAt } });
+        console.log(`[gtfs-static] ${mode} version ${versionId} is pending (feedDate=${feedDate}, activateAt=${activateAt.toISOString()})`);
+
+        // At most one pending per mode — drop older ones only now that the new one validated
+        const stalePending = await GtfsVersion.find({ status: 'pending', mode, _id: { $ne: versionId } });
+        for (const old of stalePending) {
+          console.log(`[gtfs-static] Replacing older pending ${mode} version ${old._id} (feedDate=${old.feedDate})`);
+          await deleteVersionData(old._id);
+          await GtfsVersion.deleteOne({ _id: old._id });
+        }
+        progress.step = 'done';
+        return { pendingVersionId: versionId.toString(), activateAt };
+      }
+
+      // --- Step 6: Activate new version, demote old active to previous ---
+      await activateVersion(versionId, mode, now);
+      progress.step = 'done';
+      return { newVersionId: versionId.toString() };
+    } catch (err) {
+      // Leave as 'loading' (the caller discards it on timeout, else the next load's sweep does)
+      console.error(`[gtfs-static] ${mode} load failed at step "${progress.step}":`, err.message);
+      throw err;
+    }
   } finally {
-    rss.stop();
+    const { peakMB } = rss.stop();
+    progress.peakRssMB ??= peakMB;
+    if (zipPath) await fs.promises.rm(zipPath, { force: true }).catch(() => {});
   }
 }
 
@@ -527,8 +704,8 @@ function startRssSampler(intervalMs = 250) {
 
 async function loadRoutes(dir, versionId, mode = 'rail') {
   const file = dir.files.find(f => f.path === 'routes.txt');
-  if (!file) return;
-  const rows = await parseFile(file);
+  if (!file) return 0;
+  const rows = await parseFile(file);  // ~130 rows — buffering is fine
   const docs = rows.map(r => ({
     version: versionId,
     routeId: r.route_id,
@@ -538,13 +715,13 @@ async function loadRoutes(dir, versionId, mode = 'rail') {
   }));
   await batchInsert(GtfsRoute, docs);
   console.log(`[gtfs-static] Inserted ${docs.length} ${mode} routes`);
+  return docs.length;
 }
 
-async function loadStops(dir, versionId, mode = 'rail') {
+async function loadStops(dir, versionId, mode = 'rail', signal = null) {
   const file = dir.files.find(f => f.path === 'stops.txt');
-  if (!file) return;
-  const rows = await parseFile(file);
-  const docs = rows.map(r => ({
+  if (!file) return 0;
+  const count = await streamInsertCsv(file, GtfsStop, r => ({
     version: versionId,
     stopId: r.stop_id,
     stopName: r.stop_name || '',
@@ -554,9 +731,9 @@ async function loadStops(dir, versionId, mode = 'rail') {
     parentStation: r.parent_station || '',
     // For bus: wmataCode from stop_code field; for rail: derived from stop_id pattern
     wmataCode: mode === 'bus' ? (r.stop_code || '') : deriveWmataCode(r.stop_id),
-  }));
-  await batchInsert(GtfsStop, docs);
-  console.log(`[gtfs-static] Inserted ${docs.length} ${mode} stops`);
+  }), { signal });
+  console.log(`[gtfs-static] Inserted ${count} ${mode} stops`);
+  return count;
 }
 
 /**
@@ -569,7 +746,7 @@ async function loadCalendar(dir, versionId, mode = 'rail') {
     console.log(`[gtfs-static] ${mode} calendar.txt not present — service from calendar_dates only`);
     return 0;
   }
-  const rows = await parseFile(file);
+  const rows = await parseFile(file);  // tens of rows — buffering is fine
   const flag = v => (v === '1' ? 1 : 0);
   const docs = rows.map(r => ({
     version: versionId,
@@ -584,25 +761,25 @@ async function loadCalendar(dir, versionId, mode = 'rail') {
   return docs.length;
 }
 
-async function loadCalendarDates(dir, versionId) {
+async function loadCalendarDates(dir, versionId, signal = null) {
   const file = dir.files.find(f => f.path === 'calendar_dates.txt');
-  if (!file) return;
-  const rows = await parseFile(file);
-  const docs = rows.map(r => ({
+  if (!file) return 0;
+  const count = await streamInsertCsv(file, GtfsCalendarDate, r => ({
     version: versionId,
     serviceId: r.service_id,
     date: r.date,
     exceptionType: parseInt(r.exception_type, 10),
-  }));
-  await batchInsert(GtfsCalendarDate, docs);
-  console.log(`[gtfs-static] Inserted ${docs.length} calendar_dates`);
+  }), { signal });
+  console.log(`[gtfs-static] Inserted ${count} calendar_dates`);
+  return count;
 }
 
-async function loadTrips(dir, versionId) {
+/** @returns {Promise<{ count: number, tripRoutes: Map<string,string> }>} tripId → routeId for cross-checks */
+async function loadTrips(dir, versionId, signal = null) {
+  const tripRoutes = new Map();
   const file = dir.files.find(f => f.path === 'trips.txt');
-  if (!file) return;
-  const rows = await parseFile(file);
-  const docs = rows.map(r => ({
+  if (!file) return { count: 0, tripRoutes };
+  const count = await streamInsertCsv(file, GtfsTrip, r => ({
     version: versionId,
     tripId: r.trip_id,
     routeId: r.route_id,
@@ -610,16 +787,15 @@ async function loadTrips(dir, versionId) {
     directionId: parseInt(r.direction_id, 10) || 0,
     tripHeadsign: r.trip_headsign || '',
     shapeId: r.shape_id || '',
-  }));
-  await batchInsert(GtfsTrip, docs);
-  console.log(`[gtfs-static] Inserted ${docs.length} trips`);
-  return new Map(docs.map(d => [d.tripId, d.routeId]));
+  }), { signal, onRow: r => tripRoutes.set(r.trip_id, r.route_id) });
+  console.log(`[gtfs-static] Inserted ${count} trips`);
+  return { count, tripRoutes };
 }
 
-async function loadStopTimes(dir, versionId) {
+async function loadStopTimes(dir, versionId, signal = null) {
   const file = dir.files.find(f => f.path === 'stop_times.txt');
-  if (!file) return;
-  await streamInsertStopTimes(file, versionId, 'stop_times.txt');
+  if (!file) return 0;
+  return streamInsertStopTimes(file, versionId, 'stop_times.txt', { signal });
 }
 
 /**
@@ -637,8 +813,9 @@ const isTimepointRow = row => row.timepoint !== '0';
  * @param {object} dir         unzipper directory
  * @param {*}      versionId
  * @param {Map<string,string>} [tripRoutes]  tripId → routeId, for the per-route cross-check
+ * @param {AbortSignal|null} [signal]
  */
-async function loadBusStopTimes(dir, versionId, tripRoutes = new Map()) {
+async function loadBusStopTimes(dir, versionId, tripRoutes = new Map(), signal = null) {
   const timepointFile = dir.files.find(f => f.path === 'timepoint_times.txt');
   const stopTimesFile = dir.files.find(f => f.path === 'stop_times.txt');
 
@@ -648,19 +825,23 @@ async function loadBusStopTimes(dir, versionId, tripRoutes = new Map()) {
       return 0;
     }
     console.warn('[gtfs-static] stop_times.txt not found — loading timepoint_times.txt (may be incomplete)');
-    return streamInsertStopTimes(timepointFile, versionId, 'timepoint_times.txt');
+    return streamInsertStopTimes(timepointFile, versionId, 'timepoint_times.txt', { signal });
   }
 
   const primaryByTrip = new Map();
-  const count = await streamInsertStopTimes(stopTimesFile, versionId, 'stop_times.txt (timepoint filter)',
-    isTimepointRow, row => primaryByTrip.set(row.trip_id, (primaryByTrip.get(row.trip_id) ?? 0) + 1));
+  const count = await streamInsertStopTimes(stopTimesFile, versionId, 'stop_times.txt (timepoint filter)', {
+    filter: isTimepointRow,
+    onRow: row => primaryByTrip.set(row.trip_id, (primaryByTrip.get(row.trip_id) ?? 0) + 1),
+    signal,
+  });
 
   if (timepointFile) {
     try {
       const t0 = Date.now();
-      const crossByTrip = await countRowsByTrip(timepointFile);
+      const crossByTrip = await countRowsByTrip(timepointFile, signal);
       console.log(`[gtfs-static] ${describeTimepointCrossCheck(primaryByTrip, crossByTrip, tripRoutes)} (${((Date.now() - t0) / 1000).toFixed(1)}s)`);
     } catch (err) {
+      if (signal?.aborted) throw signal.reason;
       console.warn('[gtfs-static] timepoint_times.txt cross-check skipped:', err.message);
     }
   }
@@ -701,63 +882,92 @@ function describeTimepointCrossCheck(primaryByTrip, crossByTrip, tripRoutes, max
 }
 
 /**
- * Stream-parse a stop_times-like CSV and batch-insert into GtfsStopTime.
- * Both stop_times.txt and timepoint_times.txt share the same column names.
+ * Stream-parse a CSV zip entry and batch-insert mapped rows (BATCH_SIZE per insertMany),
+ * pausing the parser while a batch is written so memory stays flat on large files.
+ * Aborting `signal` destroys the stream and rejects with the abort reason.
  *
- * @param {object} file       unzipper file entry
- * @param {*}      versionId  Mongoose ObjectId
- * @param {string} label      display name for logging
- * @param {Function|null} [filterFn]  optional row-level predicate; rows failing it are skipped
- * @param {Function|null} [onRow]     optional callback for each row that is inserted
- * @returns {Promise<number>} number of rows inserted
+ * @param {object} file   unzipper file entry
+ * @param {import('mongoose').Model} Model
+ * @param {(row: object) => object} mapRow
+ * @param {{ filter?: Function, onRow?: Function, signal?: AbortSignal|null }} [opts]
+ *        filter: rows failing it are skipped; onRow: called for each inserted row (raw CSV row)
+ * @returns {Promise<number>} rows inserted
  */
-async function streamInsertStopTimes(file, versionId, label, filterFn = null, onRow = null) {
+function streamInsertCsv(file, Model, mapRow, { filter = null, onRow = null, signal = null } = {}) {
   return new Promise((resolve, reject) => {
+    if (signal?.aborted) { reject(signal.reason); return; }
     const batch = [];
-
     let pendingFlush = Promise.resolve();
     let count = 0;
-
+    let settled = false;
+    const source = file.stream();
     const parser = csvParse({ columns: true, skip_empty_lines: true, trim: true });
+
+    const fail = err => {
+      if (settled) return;
+      settled = true;
+      signal?.removeEventListener('abort', onAbort);
+      source.unpipe?.(parser);
+      source.destroy?.();
+      parser.destroy();
+      reject(err);
+    };
+    const onAbort = () => fail(signal.reason);
+    signal?.addEventListener('abort', onAbort, { once: true });
+
     parser.on('data', row => {
-      if (filterFn && !filterFn(row)) return;
+      if (filter && !filter(row)) return;
       if (onRow) onRow(row);
-      batch.push({
-        version: versionId,
-        tripId: row.trip_id,
-        stopId: row.stop_id,
-        stopSequence: parseInt(row.stop_sequence, 10),
-        arrivalSec: parseGtfsTime(row.arrival_time),
-        departureSec: parseGtfsTime(row.departure_time),
-      });
+      batch.push(mapRow(row));
       count++;
       if (batch.length >= BATCH_SIZE) {
         parser.pause();
         const toInsert = batch.splice(0);
         pendingFlush = pendingFlush
-          .then(() => GtfsStopTime.insertMany(toInsert, { ordered: false }))
-          .then(() => parser.resume())
-          .catch(reject);
+          .then(() => Model.insertMany(toInsert, { ordered: false }))
+          .then(() => { if (!settled) parser.resume(); })
+          .catch(fail);
       }
     });
 
     parser.on('end', () => {
       pendingFlush
+        .then(() => (batch.length > 0 && !settled ? Model.insertMany(batch, { ordered: false }) : null))
         .then(() => {
-          if (batch.length > 0) {
-            return GtfsStopTime.insertMany(batch, { ordered: false });
-          }
-        })
-        .then(() => {
-          console.log(`[gtfs-static] Inserted ${count} stop_times (from ${label})`);
+          if (settled) return;
+          settled = true;
+          signal?.removeEventListener('abort', onAbort);
           resolve(count);
         })
-        .catch(reject);
+        .catch(fail);
     });
 
-    parser.on('error', reject);
-    file.stream().pipe(parser);
+    parser.on('error', fail);
+    source.on('error', fail);
+    source.pipe(parser);
   });
+}
+
+/**
+ * Stream-insert a stop_times-like CSV (stop_times.txt and timepoint_times.txt share columns).
+ *
+ * @param {object} file   unzipper file entry
+ * @param {*}      versionId
+ * @param {string} label  display name for logging
+ * @param {{ filter?: Function, onRow?: Function, signal?: AbortSignal|null }} [opts]
+ * @returns {Promise<number>} rows inserted
+ */
+async function streamInsertStopTimes(file, versionId, label, opts = {}) {
+  const count = await streamInsertCsv(file, GtfsStopTime, row => ({
+    version: versionId,
+    tripId: row.trip_id,
+    stopId: row.stop_id,
+    stopSequence: parseInt(row.stop_sequence, 10),
+    arrivalSec: parseGtfsTime(row.arrival_time),
+    departureSec: parseGtfsTime(row.departure_time),
+  }), opts);
+  console.log(`[gtfs-static] Inserted ${count} stop_times (from ${label})`);
+  return count;
 }
 
 /**
@@ -765,16 +975,22 @@ async function streamInsertStopTimes(file, versionId, label, filterFn = null, on
  * used for cross-checking feed consistency.
  *
  * @param {object} fileEntry  unzipper file entry
+ * @param {AbortSignal|null} [signal]
  * @returns {Promise<Map<string, number>>}
  */
-function countRowsByTrip(fileEntry) {
+function countRowsByTrip(fileEntry, signal = null) {
   return new Promise((resolve, reject) => {
+    if (signal?.aborted) { reject(signal.reason); return; }
     const counts = new Map();
+    const source = fileEntry.stream();
     const parser = csvParse({ columns: true, skip_empty_lines: true, trim: true });
+    const onAbort = () => { source.destroy?.(); parser.destroy(); reject(signal.reason); };
+    signal?.addEventListener('abort', onAbort, { once: true });
+    const done = fn => arg => { signal?.removeEventListener('abort', onAbort); fn(arg); };
     parser.on('data', row => counts.set(row.trip_id, (counts.get(row.trip_id) ?? 0) + 1));
-    parser.on('end', () => resolve(counts));
-    parser.on('error', reject);
-    fileEntry.stream().pipe(parser);
+    parser.on('end', done(() => resolve(counts)));
+    parser.on('error', done(reject));
+    source.pipe(parser);
   });
 }
 
@@ -837,6 +1053,8 @@ module.exports = {
   describeTimepointCrossCheck,
   computeActivateAt,
   deleteVersionData,
+  getLoadTimeoutMs,
+  streamInsertCsv,
   STOP_TIMES_MIN_RATIO,
   STOP_TIMES_FLOOR,
 };

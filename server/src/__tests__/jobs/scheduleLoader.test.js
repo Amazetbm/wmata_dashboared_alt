@@ -15,6 +15,8 @@ jest.mock('../../lib/gtfsStatic/loader', () => ({
   cleanupPreviousVersions: jest.fn().mockResolvedValue(undefined),
   activatePendingIfDue: jest.fn().mockResolvedValue({ activated: false }),
   getBusMinStopTimes: jest.fn().mockReturnValue(600000),
+  getLoadTimeoutMs: jest.fn().mockReturnValue(20 * 60000),
+  isLoadInProgress: jest.fn().mockReturnValue(false),
 }));
 
 // Mock node-cron so scheduling doesn't actually fire

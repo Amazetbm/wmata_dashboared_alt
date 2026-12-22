@@ -14,6 +14,7 @@ const {
   getScheduledDepartures,
 } = require('../lib/gtfsStatic/schedule');
 const { loadGtfsStatic, isLoadInProgress } = require('../lib/gtfsStatic/loader');
+const { getAttemptSummary } = require('../lib/gtfsStatic/loadAttempts');
 
 const DISABLED_RESP = { error: 'Schedule feature disabled' };
 
@@ -49,9 +50,13 @@ async function buildPendingStatus(pending) {
   };
 }
 
+/** feed_end_date as ISO, falling back to the service range end for versions loaded before it was stored. */
+const feedEndIso = v => isoDate(v.feedEndDate || v.meta?.serviceDateRange?.end || null);
+
 /**
  * GET /api/schedule/status
- * Returns feature flag state plus basic stats about the loaded feed.
+ * Returns feature flag state plus basic stats about the loaded feed, and per mode the latest
+ * load attempt and latest successful one (GtfsLoadAttempt) so a stalled loader is visible.
  */
 router.get('/status', async (req, res) => {
   if (!isEnabled()) return res.status(503).json(DISABLED_RESP);
@@ -71,8 +76,12 @@ router.get('/status', async (req, res) => {
         ? GtfsVersion.findOne({ status: 'pending', mode: 'bus' }).sort({ loadedAt: -1 }).lean()
         : Promise.resolve(null),
     ]);
+    const [railAttempts, busAttempts] = await Promise.all([
+      getAttemptSummary('rail'),
+      isBusEnabled() ? getAttemptSummary('bus') : Promise.resolve(null),
+    ]);
     if (!version) {
-      return res.json({ enabled: true, loaded: false });
+      return res.json({ enabled: true, loaded: false, ...railAttempts });
     }
 
     const [stopCount, tripCount, serviceIdsResult] = await Promise.all([
@@ -92,7 +101,7 @@ router.get('/status', async (req, res) => {
     if (!isBusEnabled()) {
       busObj = { enabled: false };
     } else if (!busVersion) {
-      busObj = { enabled: true, loaded: false, pending: busPending };
+      busObj = { enabled: true, loaded: false, pending: busPending, ...busAttempts };
     } else {
       const [busTripCount, busServiceResult] = await Promise.all([
         GtfsTrip.countDocuments({ version: busVersion._id }),
@@ -104,6 +113,7 @@ router.get('/status', async (req, res) => {
         loaded: true,
         feedVersion: busMetaReady ? (busVersion.meta.feedVersion || null) : null,
         feedDate: isoDate(busVersion.feedDate),
+        feedEndDate: feedEndIso(busVersion),
         loadedAt: busVersion.loadedAt,
         routeCount: busMetaReady ? busVersion.meta.routeCount : null,
         tripCount: busTripCount,
@@ -118,6 +128,7 @@ router.get('/status', async (req, res) => {
               previousSince: busPrevVersion.previousSince }
           : null,
         pending: busPending,
+        ...busAttempts,
       };
     }
 
@@ -125,6 +136,7 @@ router.get('/status', async (req, res) => {
       enabled: true,
       loaded: true,
       feedDate: version.feedDate,
+      feedEndDate: feedEndIso(version),
       loadedAt: version.loadedAt,
       feedVersion:    metaReady ? { id: version._id.toString(), gtfs: version.meta.feedVersion || null } : null,
       routeCount:     metaReady ? version.meta.routeCount  : null,
@@ -142,6 +154,7 @@ router.get('/status', async (req, res) => {
       previousVersion: prevVersion
         ? { feedDate: prevVersion.feedDate, loadedAt: prevVersion.loadedAt, previousSince: prevVersion.previousSince }
         : null,
+      ...railAttempts,
       bus: busObj,
     });
   } catch (err) {
@@ -249,7 +262,7 @@ router.post('/reload', (req, res) => {
   if (isLoadInProgress(mode)) {
     return res.status(409).json({ error: `A ${mode} schedule load is already in progress`, mode });
   }
-  loadGtfsStatic({ mode, force: true })
+  loadGtfsStatic({ mode, force: true, trigger: 'manual' })
     .then(r => console.log(`[schedule/reload] ${mode} complete:`, r))
     .catch(err => console.error(`[schedule/reload] ${mode} failed:`, err.message));
   return res.json({ message: 'Reload triggered', mode });

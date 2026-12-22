@@ -102,6 +102,79 @@ describe('AlertsPanelComponent', () => {
     expect(el().querySelector('.state.empty')?.textContent).toContain('No open alerts');
   });
 
+  describe('engine status ("no alerts" vs "alerts can\'t run")', () => {
+    const engine = (over: object = {}) => ({
+      enabled: true,
+      evaluatedAt: '2026-12-02T14:59:30.000Z',
+      suppressed: [
+        { ruleId: 'rail.missed_trips', failedChecks: ['railScheduleMatchHealthy'], reasons: ['Rail schedule matching unhealthy'] },
+        { ruleId: 'rail.line_on_time', failedChecks: ['railScheduleMatchHealthy'], reasons: ['Rail schedule matching unhealthy'] },
+      ],
+      disabled: ['bus.missed_trips'],
+      errors: [],
+      ...over,
+    });
+
+    it('lists suppressed rules and what they wait on', async () => {
+      await open();
+      await flush({ ...list([makeAlert()]), engine: engine() });
+      const block = el().querySelector('.not-running');
+      expect(block?.querySelector('.not-running-title')?.textContent).toContain('Not running (2)');
+      const items = Array.from(block!.querySelectorAll('li')).map(li => [
+        li.querySelector('.rule')?.textContent?.trim(),
+        li.querySelector('.why')?.textContent?.trim(),
+      ]);
+      expect(items).toEqual([
+        ['Rail missed trips', 'waiting on: Rail schedule matching unhealthy'],
+        ['Rail line on time', 'waiting on: Rail schedule matching unhealthy'],
+      ]);
+      // Flag-disabled rules are not listed
+      expect(block!.textContent).not.toContain('Bus missed trips');
+    });
+
+    it('empty state says rules are not running instead of a plain "No open alerts."', async () => {
+      await open();
+      await flush({ ...list([]), engine: engine() });
+      expect(el().querySelector('.state.empty')?.textContent?.trim()).toBe('No open alerts — but 2 rules are not running.');
+    });
+
+    it('plain empty state when everything is running', async () => {
+      await open();
+      await flush({ ...list([]), engine: engine({ suppressed: [] }) });
+      expect(el().querySelector('.not-running')).toBeNull();
+      expect(el().querySelector('.state.empty')?.textContent?.trim()).toBe('No open alerts.');
+    });
+
+    it('warns when the engine has not run for more than 2 minutes', async () => {
+      await open();
+      await flush({ ...list([]), engine: engine({ suppressed: [], evaluatedAt: '2026-12-02T14:46:00.000Z' }) });
+      expect(el().querySelector('.engine-warning')?.textContent).toContain('Alert engine last ran 14 min ago');
+    });
+
+    it('notes when the engine has not run since startup', async () => {
+      await open();
+      await flush({ ...list([]), engine: engine({ suppressed: [], evaluatedAt: null }) });
+      expect(el().querySelector('.engine-warning')?.textContent).toContain("hasn't run yet");
+    });
+
+    it('older servers without engine status render as before', async () => {
+      await open();
+      await flush(list([]));
+      expect(el().querySelector('.not-running')).toBeNull();
+      expect(el().querySelector('.engine-warning')).toBeNull();
+      expect(el().querySelector('.state.empty')?.textContent?.trim()).toBe('No open alerts.');
+    });
+
+    it('the Recent tab does not show the not-running block', async () => {
+      await open();
+      await flush({ ...list([]), engine: engine() });
+      (el().querySelectorAll('.tab')[1] as HTMLButtonElement).click();
+      await settle();
+      await flush({ ...list([]), engine: engine() });
+      expect(el().querySelector('.not-running')).toBeNull();
+    });
+  });
+
   it('shows the server error message', async () => {
     await open();
     httpMock.expectOne(isAlertsReq).flush({ error: 'Alerts are disabled (ALERTS_ENABLED)' }, { status: 503, statusText: 'x' });

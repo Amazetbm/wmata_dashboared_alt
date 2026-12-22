@@ -149,7 +149,7 @@ const TOOL_DEFINITIONS = [
   },
   {
     name: 'get_alerts',
-    description: 'Get dashboard alerts: problems the system has detected and confirmed over several 30 s cycles (e.g. a stale data feed). status=open (default) lists what is wrong right now; status=resolved lists recently cleared ones. Each alert has severity (info/warning/critical), mode (rail/bus/system), scope {kind, id} (line, route, station, or system), title, message, and ageMin. Returns at most 25, newest first. Returns enabled:false when alerting is turned off.',
+    description: 'Get dashboard alerts: problems the system has detected and confirmed over several 30 s cycles (e.g. a stale data feed, a schedule that failed to load, is expiring, or stopped matching). status=open (default) lists what is wrong right now; status=resolved lists recently cleared ones. Each alert has severity (info/warning/critical), mode (rail/bus/system), scope {kind, id} (line, route, station, or system), title, message, and ageMin. notRunning lists rules that can\'t run right now and why, so an empty list isn\'t necessarily all clear. Returns at most 25, newest first. Returns enabled:false when alerting is turned off.',
     inputSchema: {
       type: 'object',
       properties: {

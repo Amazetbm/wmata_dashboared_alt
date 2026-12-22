@@ -178,7 +178,11 @@ function createEngine({ rules, Alert, notifier = null, logger = console }) {
         return { skipped: true };
       }
       running = true;
-      const result = { skipped: false, suppressed: [], errors: [] };
+      // suppressed: rule ids (kept for callers/tests); suppressedDetail: why, per rule.
+      // A rule whose failed checks are all switched off by feature flags is 'disabled', not
+      // suppressed — it isn't meant to run, so it isn't a problem to surface.
+      const disabledChecks = new Set(context.disabledChecks ?? []);
+      const result = { skipped: false, suppressed: [], suppressedDetail: [], errors: [] };
       try {
         const now = context.now;
         const open = await Alert.find({ status: 'open' }).lean();
@@ -189,6 +193,11 @@ function createEngine({ rules, Alert, notifier = null, logger = console }) {
           if (failed.length) {
             // Suppressed: don't evaluate, leave counters and open alerts untouched.
             result.suppressed.push(rule.id);
+            result.suppressedDetail.push({
+              ruleId: rule.id,
+              failedChecks: failed,
+              disabled: failed.every(check => disabledChecks.has(check)),
+            });
             continue;
           }
           let findings;
