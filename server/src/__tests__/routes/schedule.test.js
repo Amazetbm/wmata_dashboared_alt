@@ -21,7 +21,18 @@ const GtfsStop = require('../../models/GtfsStop');
 const GtfsRoute = require('../../models/GtfsRoute');
 const GtfsCalendar = require('../../models/GtfsCalendar');
 const GtfsLoadAttempt = require('../../models/GtfsLoadAttempt');
-const { loadGtfsStatic, computeAndStoreMeta } = require('../../lib/gtfsStatic/loader');
+const { loadGtfsStatic, computeAndStoreMeta, isLoadInProgress } = require('../../lib/gtfsStatic/loader');
+
+// POST /reload starts the load in the background. It records an attempt in Mongo before it
+// fails on the mocked download, so it can still be in flight when the next test starts
+// (seen on slower CI runners). Wait until the mode's guard is actually released.
+async function waitForLoadIdle(mode, timeoutMs = 10000) {
+  const deadline = Date.now() + timeoutMs;
+  while (isLoadInProgress(mode)) {
+    if (Date.now() > deadline) throw new Error(`${mode} load still in progress after ${timeoutMs} ms`);
+    await new Promise(r => setTimeout(r, 10));
+  }
+}
 
 // ---- Fixture data (same as schedule.test.js) ----
 const FEED_INFO = `feed_publisher_name,feed_publisher_url,feed_lang,feed_start_date,feed_end_date,feed_version
@@ -223,9 +234,15 @@ describe('feature flag enabled', () => {
   });
 
   it('POST /api/schedule/reload triggers a reload and returns 200', async () => {
-    const res = await request(app).post('/api/schedule/reload');
-    expect(res.status).toBe(200);
-    expect(res.body.message).toMatch(/triggered/i);
+    const errSpy = jest.spyOn(console, 'error').mockImplementation(() => {}); // axios is mocked to reject
+    try {
+      const res = await request(app).post('/api/schedule/reload');
+      expect(res.status).toBe(200);
+      expect(res.body.message).toMatch(/triggered/i);
+      await waitForLoadIdle('rail');
+    } finally {
+      errSpy.mockRestore();
+    }
   });
 });
 
@@ -418,7 +435,7 @@ describe('bus object in GET /api/schedule/status', () => {
     const res = await request(app).post('/api/schedule/reload?mode=bus');
     expect(res.status).toBe(200);
     expect(res.body).toEqual({ message: 'Reload triggered', mode: 'bus' });
-    await new Promise(r => setImmediate(r));
+    await waitForLoadIdle('bus');
     errSpy.mockRestore();
   });
 
@@ -455,16 +472,21 @@ describe('bus object in GET /api/schedule/status', () => {
       const rail = await request(app).post('/api/schedule/reload?mode=rail');
       expect(rail.status).toBe(200);
     } finally {
+      // The load writes its attempt record before it downloads, so the download may not have started yet
+      for (let i = 0; !failDownload && i < 1000; i++) await new Promise(r => setTimeout(r, 10));
       failDownload(new Error('released'));
-      await new Promise(r => setImmediate(r));
-      await new Promise(r => setImmediate(r));
-      errSpy.mockRestore();
+      await waitForLoadIdle('bus');
+      await waitForLoadIdle('rail');
     }
 
     // Once the first load settles (here: failed), a new reload is accepted again
-    const again = await request(app).post('/api/schedule/reload?mode=bus');
-    expect(again.status).toBe(200);
-    await new Promise(r => setImmediate(r));
+    try {
+      const again = await request(app).post('/api/schedule/reload?mode=bus');
+      expect(again.status).toBe(200);
+      await waitForLoadIdle('bus');
+    } finally {
+      errSpy.mockRestore();
+    }
   });
 
   describe('with a pending bus version', () => {
