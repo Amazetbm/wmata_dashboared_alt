@@ -7,7 +7,8 @@ const GtfsRoute = require('../../models/GtfsRoute');
 const GtfsTrip = require('../../models/GtfsTrip');
 const GtfsStopTime = require('../../models/GtfsStopTime');
 const GtfsCalendarDate = require('../../models/GtfsCalendarDate');
-const { getTripWindows, pruneTripWindowCache, _tripWindowCacheSizes } = require('../../lib/gtfsStatic/schedule');
+const GtfsCalendar = require('../../models/GtfsCalendar');
+const { getTripWindows, getActiveServiceIds, pruneTripWindowCache, _tripWindowCacheSizes } = require('../../lib/gtfsStatic/schedule');
 
 let mongod;
 beforeAll(async () => {
@@ -131,5 +132,44 @@ describe('getTripWindows', () => {
     pruneTripWindowCache([]);
     expect(_tripWindowCacheSizes()).toEqual({ spans: 0, windows: 0 });
     spy.mockRestore();
+  });
+});
+
+describe('getTripWindows — bus feed with service in calendar.txt', () => {
+  /** The 2026-12 WMATA bus shape: base service in calendar.txt, calendar_dates only removes. */
+  async function makeBusVersion() {
+    const v = await GtfsVersion.create({ feedHash: 'bus-cal', feedDate: '20261217', mode: 'bus', status: 'active' });
+    await GtfsRoute.create({ version: v._id, routeId: 'D20', lineCode: 'D20', longName: 'D20' });
+    const trips = [
+      { tripId: 'WD1', serviceId: 'WD', stops: [[28800, 28800], [30600, 30600]] }, // 08:00–08:30
+      { tripId: 'WD2', serviceId: 'WD', stops: [[61200, 61200], [63000, 63000]] }, // 17:00–17:30
+      { tripId: 'SA1', serviceId: 'SA', stops: [[36000, 36000], [37800, 37800]] },
+    ];
+    for (const t of trips) {
+      await GtfsTrip.create({ version: v._id, tripId: t.tripId, routeId: 'D20', serviceId: t.serviceId, directionId: 0, tripHeadsign: 'X' });
+      await GtfsStopTime.insertMany(t.stops.map(([arr, dep], i) => ({
+        version: v._id, tripId: t.tripId, stopId: `S${i}`, stopSequence: i + 1, arrivalSec: arr, departureSec: dep,
+      })));
+    }
+    await GtfsCalendar.insertMany([
+      { version: v._id, serviceId: 'WD', mon: 1, tue: 1, wed: 1, thu: 1, fri: 1, sat: 0, sun: 0, startDate: '20261217', endDate: '20270326' },
+      { version: v._id, serviceId: 'SA', mon: 0, tue: 0, wed: 0, thu: 0, fri: 0, sat: 1, sun: 0, startDate: '20261217', endDate: '20270326' },
+    ]);
+    await GtfsCalendarDate.create({ version: v._id, serviceId: 'WD', date: '20261225', exceptionType: 2 });
+    return v._id;
+  }
+
+  test('weekday windows come from calendar.txt (previously 0 — calendar_dates had only removals)', async () => {
+    const vid = await makeBusVersion();
+    expect(await getActiveServiceIds('2026-12-21', vid, 'bus')).toEqual(['WD']);
+    const wins = await getTripWindows('bus', '2026-12-21', [vid]);
+    expect(wins.map(w => w.tripId).sort()).toEqual(['WD1', 'WD2']);
+    expect(wins.find(w => w.tripId === 'WD2').start.toISOString()).toBe('2026-12-21T22:00:00.000Z'); // 17:00 EST
+  });
+
+  test('Saturday and a calendar_dates removal', async () => {
+    const vid = await makeBusVersion();
+    expect((await getTripWindows('bus', '2026-12-26', [vid])).map(w => w.tripId)).toEqual(['SA1']);
+    expect(await getTripWindows('bus', '2026-12-25', [vid])).toEqual([]); // Christmas: WD removed
   });
 });

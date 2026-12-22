@@ -19,7 +19,6 @@ const {
   cleanupPreviousVersions,
   getBusMinStopTimes,
   computeActivateAt,
-  DEFAULT_BUS_MIN_STOP_TIMES,
 } = require('../../lib/gtfsStatic/loader');
 
 // Transition timeline (all UTC; ET = UTC-5 in December)
@@ -48,7 +47,7 @@ WD,20261210,1
  * @param {number} [opts.routes=2]
  * @param {string} [opts.feedVersion]
  */
-function buildZip({ feedStart, tripPrefix = 'old', routes = 2, feedVersion = 'v1' }) {
+function buildZip({ feedStart, tripPrefix = 'old', routes = 2, feedVersion = 'v1', stopTimes = 6 }) {
   const routeIds = ['A11', 'B30', 'C21'].slice(0, routes);
   const zip = new AdmZip();
   zip.addFile('feed_info.txt', Buffer.from(
@@ -64,7 +63,10 @@ function buildZip({ feedStart, tripPrefix = 'old', routes = 2, feedVersion = 'v1
     'route_id,service_id,trip_id,trip_headsign,direction_id\n' +
     routeIds.map((r, i) => `${r},WD,${tripPrefix}_${r}_1,Head ${i},${i % 2}`).join('\n') + '\n'));
   const st = ['trip_id,arrival_time,departure_time,stop_id,stop_sequence'];
-  for (let i = 1; i <= 6; i++) st.push(`${tripPrefix}_A11_1,08:0${i}:00,08:0${i}:00,1001,${i}`);
+  for (let i = 1; i <= stopTimes; i++) {
+    const t = `08:${String(i).padStart(2, '0')}:00`;
+    st.push(`${tripPrefix}_A11_1,${t},${t},1001,${i}`);
+  }
   zip.addFile('timepoint_times.txt', Buffer.from(st.join('\n') + '\n'));
   return zip.toBuffer();
 }
@@ -343,7 +345,7 @@ describe('computeActivateAt (DST)', () => {
   });
 });
 
-describe('GTFS_BUS_MIN_STOP_TIMES', () => {
+describe('GTFS_BUS_MIN_STOP_TIMES (optional override)', () => {
   let warnSpy;
   beforeEach(() => { warnSpy = jest.spyOn(console, 'warn').mockImplementation(() => {}); });
   afterEach(() => {
@@ -351,10 +353,9 @@ describe('GTFS_BUS_MIN_STOP_TIMES', () => {
     delete process.env.GTFS_BUS_MIN_STOP_TIMES;
   });
 
-  it('defaults to 600000 when unset or empty', () => {
-    expect(DEFAULT_BUS_MIN_STOP_TIMES).toBe(600000);
-    expect(getBusMinStopTimes({})).toBe(600000);
-    expect(getBusMinStopTimes({ GTFS_BUS_MIN_STOP_TIMES: '' })).toBe(600000);
+  it('is null when unset or empty, so the relative rule applies', () => {
+    expect(getBusMinStopTimes({})).toBeNull();
+    expect(getBusMinStopTimes({ GTFS_BUS_MIN_STOP_TIMES: '' })).toBeNull();
     expect(warnSpy).not.toHaveBeenCalled();
   });
 
@@ -362,8 +363,8 @@ describe('GTFS_BUS_MIN_STOP_TIMES', () => {
     expect(getBusMinStopTimes({ GTFS_BUS_MIN_STOP_TIMES: '250000' })).toBe(250000);
   });
 
-  it.each(['abc', '-1', '0', '1.5'])('falls back with a warning for %p', (raw) => {
-    expect(getBusMinStopTimes({ GTFS_BUS_MIN_STOP_TIMES: raw })).toBe(600000);
+  it.each(['abc', '-1', '0', '1.5'])('ignores %p with a warning', (raw) => {
+    expect(getBusMinStopTimes({ GTFS_BUS_MIN_STOP_TIMES: raw })).toBeNull();
     expect(warnSpy).toHaveBeenCalledWith(expect.stringContaining('GTFS_BUS_MIN_STOP_TIMES'));
   });
 
@@ -373,11 +374,58 @@ describe('GTFS_BUS_MIN_STOP_TIMES', () => {
     // Fixture has 6 stop_times: a threshold of 7 rejects…
     process.env.GTFS_BUS_MIN_STOP_TIMES = '7';
     await expect(loadGtfsStatic({ mode: 'bus', minRoutes: 2, zipBuffer, now: PUBLISH_NOW }))
-      .rejects.toThrow(/only 6 stop_times \(threshold: 7\)/);
+      .rejects.toThrow(/only 6 stop_times \(threshold: 7, override/);
 
     // …and a threshold of 6 accepts
     process.env.GTFS_BUS_MIN_STOP_TIMES = '6';
     const res = await loadGtfsStatic({ mode: 'bus', minRoutes: 2, zipBuffer, now: PUBLISH_NOW });
     expect(res.newVersionId).toBeDefined();
+  });
+});
+
+describe('relative stop_times threshold', () => {
+  let logSpy;
+  beforeEach(() => { logSpy = jest.spyOn(console, 'log').mockImplementation(() => {}); });
+  afterEach(() => logSpy.mockRestore());
+
+  // No minStopTimeCount and no env var → the relative rule (or floor) applies
+  const loadRelative = opts => loadGtfsStatic({ mode: 'bus', minRoutes: 2, now: PUBLISH_NOW, ...opts });
+  const ruleLog = () => logSpy.mock.calls.map(c => String(c[0])).filter(l => l.includes('stop_times check'));
+
+  it('needs ≥ 50% of the active version: fails just below, passes at exactly 50%', async () => {
+    await loadRelative({ zipBuffer: buildZip({ feedStart: OLD_FEED_START, stopTimes: 10 }), minStopTimeFloor: 1 });
+
+    await expect(loadRelative({ zipBuffer: buildZip({ feedStart: OLD_FEED_START, tripPrefix: 'a', stopTimes: 4 }) }))
+      .rejects.toThrow(/only 4 stop_times \(threshold: 5, relative: 50% of active 10\)/);
+
+    const res = await loadRelative({ zipBuffer: buildZip({ feedStart: OLD_FEED_START, tripPrefix: 'b', stopTimes: 5 }) });
+    expect(res.newVersionId).toBeDefined();
+    expect(ruleLog().at(-1)).toMatch(/bus stop_times check: 5 ≥ 5 \(relative: 50% of active 10\) — ok/);
+  });
+
+  it('a smaller feed passes when it is a legitimate share of the active one (format change)', async () => {
+    await loadRelative({ zipBuffer: buildZip({ feedStart: OLD_FEED_START, stopTimes: 14 }), minStopTimeFloor: 1 });
+    // 14 → 10 is ~71%, the shape of the 2026-12 feed change (680k → 481k)
+    const res = await loadRelative({ zipBuffer: buildZip({ feedStart: OLD_FEED_START, tripPrefix: 'n', stopTimes: 10 }) });
+    expect(res.newVersionId).toBeDefined();
+  });
+
+  it('uses the 100000 floor when there is no active version', async () => {
+    await expect(loadRelative({ zipBuffer: buildZip({ feedStart: OLD_FEED_START }) }))
+      .rejects.toThrow(/only 6 stop_times \(threshold: 100000, floor: no active version\)/);
+  });
+
+  it('the floor is overridable (tests/ops) and its use is logged', async () => {
+    const res = await loadRelative({ zipBuffer: buildZip({ feedStart: OLD_FEED_START }), minStopTimeFloor: 6 });
+    expect(res.newVersionId).toBeDefined();
+    expect(ruleLog().at(-1)).toMatch(/bus stop_times check: 6 ≥ 6 \(floor: no active version\) — ok/);
+  });
+
+  it('an explicit override wins over the relative rule and is logged as such', async () => {
+    await loadRelative({ zipBuffer: buildZip({ feedStart: OLD_FEED_START, stopTimes: 10 }), minStopTimeFloor: 1 });
+    // 3 < 50% of 10, but the explicit override (3) applies instead
+    const res = await loadRelative({ zipBuffer: buildZip({ feedStart: OLD_FEED_START, tripPrefix: 'o', stopTimes: 3 }), minStopTimeCount: 3 });
+    expect(res.newVersionId).toBeDefined();
+    expect(ruleLog().at(-1)).toMatch(/3 ≥ 3 \(override/);
   });
 });

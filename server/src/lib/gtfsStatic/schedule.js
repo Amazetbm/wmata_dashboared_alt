@@ -5,10 +5,10 @@ const mongoose = require('mongoose');
 const GtfsVersion = require('../../models/GtfsVersion');
 const GtfsRoute = require('../../models/GtfsRoute');
 const GtfsStop = require('../../models/GtfsStop');
-const GtfsCalendarDate = require('../../models/GtfsCalendarDate');
 const GtfsTrip = require('../../models/GtfsTrip');
 const GtfsStopTime = require('../../models/GtfsStopTime');
 const { gtfsToUtc } = require('./timeUtils');
+const { getActiveServiceIdsDb } = require('./serviceCalendar');
 
 /**
  * Get the ObjectId of the currently active GtfsVersion for a given mode.
@@ -22,38 +22,22 @@ async function getActiveVersionId(mode = 'rail') {
 }
 
 /**
- * Return all active service_ids for the given local date.
+ * Return all active service_ids for the given local date, per the GTFS spec:
+ * calendar.txt services whose weekday flag is set and whose start_date–end_date covers the
+ * date, then calendar_dates.txt for that date (exception_type 1 adds, 2 removes).
  *
- * WMATA's GTFS feed uses calendar_dates-only (no calendar.txt):
- *   - exception_type=1 → service IS running on this date
- *   - exception_type=2 → service is NOT running (removal from a base schedule)
+ * WMATA rail uses calendar_dates only; the bus feed (since 2026-12) defines its base
+ * service in calendar.txt and uses calendar_dates for removals.
  *
  * @param {string} localDateStr  "YYYY-MM-DD"
  * @param {mongoose.Types.ObjectId} [versionId]  defaults to active version
  * @param {'rail'|'bus'} [mode='rail']
- * @returns {Promise<string[]>}
+ * @returns {Promise<string[]>}  sorted
  */
 async function getActiveServiceIds(localDateStr, versionId, mode = 'rail') {
   const vid = versionId || (await getActiveVersionId(mode));
   if (!vid) return [];
-
-  // Convert "YYYY-MM-DD" → "YYYYMMDD" for GTFS date field
-  const gtfsDate = localDateStr.replace(/-/g, '');
-
-  const entries = await GtfsCalendarDate.find({
-    version: vid,
-    date: gtfsDate,
-  }).lean();
-
-  const added = new Set();
-  const removed = new Set();
-  for (const e of entries) {
-    if (e.exceptionType === 1) added.add(e.serviceId);
-    else if (e.exceptionType === 2) removed.add(e.serviceId);
-  }
-  for (const id of removed) added.delete(id);
-
-  return [...added];
+  return getActiveServiceIdsDb(localDateStr, vid);
 }
 
 /**

@@ -1,8 +1,8 @@
 const mongoose = require('mongoose');
 
-// NOTE: WMATA's GTFS static feed does not include calendar.txt.
-// Service is entirely defined via calendar_dates.txt. This model is kept
-// for structural completeness; the loader will not populate it.
+// calendar.txt rows (weekly service pattern + date range), versioned like the other GTFS
+// collections. WMATA's bus feed uses it (since 2026-12); the rail feed has no calendar.txt
+// and defines service through calendar_dates.txt alone. See lib/gtfsStatic/serviceCalendar.js.
 const gtfsCalendarSchema = new mongoose.Schema({
   version:   { type: mongoose.Schema.Types.ObjectId, ref: 'GtfsVersion', required: true },
   serviceId: { type: String, required: true },

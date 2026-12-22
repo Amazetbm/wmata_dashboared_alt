@@ -19,6 +19,7 @@ const AdmZip = require('adm-zip');
 const GtfsVersion = require('../../models/GtfsVersion');
 const GtfsStop = require('../../models/GtfsStop');
 const GtfsRoute = require('../../models/GtfsRoute');
+const GtfsCalendar = require('../../models/GtfsCalendar');
 const { loadGtfsStatic, computeAndStoreMeta } = require('../../lib/gtfsStatic/loader');
 
 // ---- Fixture data (same as schedule.test.js) ----
@@ -371,6 +372,77 @@ describe('bus object in GET /api/schedule/status', () => {
     const res = await request(app).get('/api/schedule/status');
     expect(res.status).toBe(200);
     expect(res.body.bus).toHaveProperty('pending', null);
+  });
+
+  it('bus.coversToday follows calendar.txt (no calendar_dates additions needed)', async () => {
+    // The 2026-12 bus feed defines base service in calendar.txt only
+    let res = await request(app).get('/api/schedule/status');
+    expect(res.body.bus.coversToday).toBe(false);
+
+    await GtfsCalendar.create({
+      version: busVersionId, serviceId: 'EVERYDAY',
+      mon: 1, tue: 1, wed: 1, thu: 1, fri: 1, sat: 1, sun: 1, startDate: '20000101', endDate: '20991231',
+    });
+    try {
+      res = await request(app).get('/api/schedule/status');
+      expect(res.body.bus.coversToday).toBe(true);
+    } finally {
+      await GtfsCalendar.deleteMany({ version: busVersionId });
+    }
+  });
+
+  it('POST /api/schedule/reload?mode=bus triggers a bus reload', async () => {
+    const errSpy = jest.spyOn(console, 'error').mockImplementation(() => {}); // axios is mocked to reject
+    const res = await request(app).post('/api/schedule/reload?mode=bus');
+    expect(res.status).toBe(200);
+    expect(res.body).toEqual({ message: 'Reload triggered', mode: 'bus' });
+    await new Promise(r => setImmediate(r));
+    errSpy.mockRestore();
+  });
+
+  it('POST /api/schedule/reload?mode=bus → 503 when the bus schedule is disabled', async () => {
+    process.env.GTFS_BUS_SCHEDULE = 'false';
+    try {
+      const res = await request(app).post('/api/schedule/reload?mode=bus');
+      expect(res.status).toBe(503);
+    } finally {
+      process.env.GTFS_BUS_SCHEDULE = 'true';
+    }
+  });
+
+  it('POST /api/schedule/reload with an unknown mode → 400', async () => {
+    const res = await request(app).post('/api/schedule/reload?mode=ferry');
+    expect(res.status).toBe(400);
+  });
+
+  it('POST /api/schedule/reload → 409 while a load for that mode is running; other mode unaffected', async () => {
+    const axios = require('axios');
+    const errSpy = jest.spyOn(console, 'error').mockImplementation(() => {});
+    let failDownload;
+    // Hold the bus zip download open so the first reload stays in flight
+    axios.get.mockImplementationOnce(() => new Promise((_, reject) => { failDownload = reject; }));
+    try {
+      const first = await request(app).post('/api/schedule/reload?mode=bus');
+      expect(first.status).toBe(200);
+
+      const second = await request(app).post('/api/schedule/reload?mode=bus');
+      expect(second.status).toBe(409);
+      expect(second.body).toEqual({ error: 'A bus schedule load is already in progress', mode: 'bus' });
+
+      // Rail isn't blocked by a bus load
+      const rail = await request(app).post('/api/schedule/reload?mode=rail');
+      expect(rail.status).toBe(200);
+    } finally {
+      failDownload(new Error('released'));
+      await new Promise(r => setImmediate(r));
+      await new Promise(r => setImmediate(r));
+      errSpy.mockRestore();
+    }
+
+    // Once the first load settles (here: failed), a new reload is accepted again
+    const again = await request(app).post('/api/schedule/reload?mode=bus');
+    expect(again.status).toBe(200);
+    await new Promise(r => setImmediate(r));
   });
 
   describe('with a pending bus version', () => {
