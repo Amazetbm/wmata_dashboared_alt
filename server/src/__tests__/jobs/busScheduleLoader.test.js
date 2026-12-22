@@ -148,9 +148,10 @@ describe('scheduleLoader runLoad(bus) — GTFS_BUS_MIN_STOP_TIMES', () => {
     expect(loadGtfsStatic).toHaveBeenCalledWith(expect.objectContaining({ mode: 'bus', minStopTimeCount: 250000 }));
   });
 
-  it('passes the 600000 default when unset', async () => {
+  it('passes no threshold when unset (the loader applies the relative rule)', async () => {
     await init('bus');
     await new Promise(r => setImmediate(r));
-    expect(loadGtfsStatic).toHaveBeenCalledWith(expect.objectContaining({ mode: 'bus', minStopTimeCount: 600000 }));
+    expect(loadGtfsStatic).toHaveBeenCalledWith(expect.objectContaining({ mode: 'bus' }));
+    expect(loadGtfsStatic.mock.calls.at(-1)[0]).not.toHaveProperty('minStopTimeCount');
   });
 });

@@ -126,8 +126,11 @@ async function runActivationCheck(mode) {
 async function runLoad(mode, opts = {}) {
   try {
     const loadOpts = { ...opts, mode };
+    // Optional explicit override; when unset the loader applies the relative rule
+    // (≥ 50% of the active version's stop_times, floor 100000 with no active version).
     if (mode === 'bus' && loadOpts.minStopTimeCount == null) {
-      loadOpts.minStopTimeCount = getBusMinStopTimes();
+      const override = getBusMinStopTimes();
+      if (override != null) loadOpts.minStopTimeCount = override;
     }
     const result = await loadGtfsStatic(loadOpts);
     if (result.skipped) {

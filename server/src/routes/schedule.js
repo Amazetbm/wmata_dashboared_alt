@@ -13,7 +13,7 @@ const {
   getActiveServiceIds,
   getScheduledDepartures,
 } = require('../lib/gtfsStatic/schedule');
-const { loadGtfsStatic } = require('../lib/gtfsStatic/loader');
+const { loadGtfsStatic, isLoadInProgress } = require('../lib/gtfsStatic/loader');
 
 const DISABLED_RESP = { error: 'Schedule feature disabled' };
 
@@ -233,17 +233,26 @@ router.get('/station/:code', async (req, res) => {
 });
 
 /**
- * POST /api/schedule/reload
- * Trigger a forced reload of the GTFS static feed (dev/ops tool).
+ * POST /api/schedule/reload[?mode=rail|bus]
+ * Trigger a forced reload of a GTFS static feed (dev/ops tool); mode defaults to rail.
  * Fire-and-forget — returns immediately while the load runs in the background.
- * Only available when GTFS_RAIL_SCHEDULE=true.
+ * Rail requires GTFS_RAIL_SCHEDULE=true; bus requires GTFS_BUS_SCHEDULE=true.
+ * 409 while a load for the same mode is already running (reload, cron or startup).
  */
 router.post('/reload', (req, res) => {
-  if (!isEnabled()) return res.status(503).json(DISABLED_RESP);
-  loadGtfsStatic({ force: true })
-    .then(r => console.log('[schedule/reload] Complete:', r))
-    .catch(err => console.error('[schedule/reload] Failed:', err.message));
-  return res.json({ message: 'Reload triggered' });
+  const mode = req.query.mode ?? 'rail';
+  if (mode !== 'rail' && mode !== 'bus') {
+    return res.status(400).json({ error: "mode must be 'rail' or 'bus'" });
+  }
+  if (mode === 'rail' && !isEnabled()) return res.status(503).json(DISABLED_RESP);
+  if (mode === 'bus' && !isBusEnabled()) return res.status(503).json({ error: 'Bus schedule feature disabled' });
+  if (isLoadInProgress(mode)) {
+    return res.status(409).json({ error: `A ${mode} schedule load is already in progress`, mode });
+  }
+  loadGtfsStatic({ mode, force: true })
+    .then(r => console.log(`[schedule/reload] ${mode} complete:`, r))
+    .catch(err => console.error(`[schedule/reload] ${mode} failed:`, err.message));
+  return res.json({ message: 'Reload triggered', mode });
 });
 
 /**

@@ -8,6 +8,7 @@ const AdmZip = require('adm-zip');
 const GtfsVersion = require('../../models/GtfsVersion');
 const GtfsRoute = require('../../models/GtfsRoute');
 const GtfsStop = require('../../models/GtfsStop');
+const GtfsCalendar = require('../../models/GtfsCalendar');
 const GtfsCalendarDate = require('../../models/GtfsCalendarDate');
 const GtfsTrip = require('../../models/GtfsTrip');
 const GtfsStopTime = require('../../models/GtfsStopTime');
@@ -59,12 +60,12 @@ BLUE,WD,trip_004,Largo Town Center,0,,RBLU_1,11968415,112
 `;
 
 // 5 stops per trip, 4 trips = 20 rows
-function buildStopTimes() {
+function buildStopTimes(stopsPerTrip = 5) {
   const stopIds = ['PF_A01_C', 'PF_A02_C', 'PF_A01_C', 'PF_A02_C'];
   const trips = ['trip_001', 'trip_002', 'trip_003', 'trip_004'];
   const lines = ['trip_id,arrival_time,departure_time,stop_id,stop_sequence,pickup_type,drop_off_type,shape_dist_traveled'];
   for (let t = 0; t < trips.length; t++) {
-    for (let s = 0; s < 5; s++) {
+    for (let s = 0; s < stopsPerTrip; s++) {
       const hh = String(6 + t).padStart(2, '0');
       const mm = String(s * 10).padStart(2, '0');
       lines.push(`${trips[t]},${hh}:${mm}:00,${hh}:${mm}:00,${stopIds[t % stopIds.length]},${s + 1},0,0,0`);
@@ -73,7 +74,7 @@ function buildStopTimes() {
   return lines.join('\n') + '\n';
 }
 
-function buildZip(hash = '') {
+function buildZip(hash = '', stopsPerTrip = 5) {
   const zip = new AdmZip();
   zip.addFile('feed_info.txt', Buffer.from(FEED_INFO));
   zip.addFile('agency.txt',    Buffer.from(AGENCY));
@@ -81,7 +82,7 @@ function buildZip(hash = '') {
   zip.addFile('stops.txt',     Buffer.from(STOPS));
   zip.addFile('calendar_dates.txt', Buffer.from(CALENDAR_DATES));
   zip.addFile('trips.txt',     Buffer.from(TRIPS));
-  zip.addFile('stop_times.txt', Buffer.from(buildStopTimes()));
+  zip.addFile('stop_times.txt', Buffer.from(buildStopTimes(stopsPerTrip)));
   // Add a tiny comment to distinguish hash when requested
   if (hash) zip.addFile('_hash.txt', Buffer.from(hash));
   return zip.toBuffer();
@@ -194,6 +195,25 @@ describe('loadGtfsStatic', () => {
 
     // New version is active
     expect(await GtfsVersion.findOne({ status: 'active' })).not.toBeNull();
+  });
+});
+
+describe('rail: calendar_dates-only feed and stop_times check', () => {
+  it('a rail feed without calendar.txt loads no calendar rows; meta comes from calendar_dates', async () => {
+    await load({ zipBuffer: buildZip() });
+    const version = await GtfsVersion.findOne({ status: 'active', mode: 'rail' }).lean();
+    expect(await GtfsCalendar.countDocuments({ version: version._id })).toBe(0);
+    // Same values the calendar_dates-only computation produced: WD + WK added, 2026-10-28..31
+    expect(version.meta.serviceIdCount).toBe(2);
+    expect(version.meta.serviceDateRange).toEqual({ start: '20261028', end: '20261031' });
+  });
+
+  it('rejects a rail feed with < 50% of the active version\'s stop_times, accepts ≥ 50%', async () => {
+    await load({ zipBuffer: buildZip('v1', 5) });                 // 20 stop_times active
+    await expect(load({ zipBuffer: buildZip('v2', 2) }))           // 8 < 10
+      .rejects.toThrow(/only 8 stop_times \(threshold: 10, relative: 50% of active 20\)/);
+    const res = await load({ zipBuffer: buildZip('v3', 3) });      // 12 ≥ 10
+    expect(res.newVersionId).toBeDefined();
   });
 });
 

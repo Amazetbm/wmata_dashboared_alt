@@ -10,9 +10,11 @@ const { parseGtfsTime } = require('./timeUtils');
 const GtfsVersion = require('../../models/GtfsVersion');
 const GtfsRoute = require('../../models/GtfsRoute');
 const GtfsStop = require('../../models/GtfsStop');
+const GtfsCalendar = require('../../models/GtfsCalendar');
 const GtfsCalendarDate = require('../../models/GtfsCalendarDate');
 const GtfsTrip = require('../../models/GtfsTrip');
 const GtfsStopTime = require('../../models/GtfsStopTime');
+const { getServiceSummary } = require('./serviceCalendar');
 
 const FEED_URLS = {
   rail: 'https://api.wmata.com/gtfs/rail-gtfs-static.zip',
@@ -49,25 +51,62 @@ function deriveWmataCode(stopId) {
   return '';
 }
 
-const DEFAULT_BUS_MIN_STOP_TIMES = 600_000;
 const ACTIVATION_TZ = 'America/New_York';
 
+/** A new version must have at least this share of the active version's stop_times. */
+const STOP_TIMES_MIN_RATIO = 0.5;
+/** Absolute stop_times minimum when there is no active version to compare with. */
+const STOP_TIMES_FLOOR = { bus: 100_000, rail: 1 };
+
 /**
- * Bus stop_times validation threshold from GTFS_BUS_MIN_STOP_TIMES.
- * Missing → default; invalid (non-integer or ≤ 0) → warn and default.
+ * Optional bus stop_times override from GTFS_BUS_MIN_STOP_TIMES.
+ * Unset → null (the relative rule applies); invalid (non-integer or ≤ 0) → warn and null.
  *
  * @param {object} [env=process.env]
- * @returns {number}
+ * @returns {number|null}
  */
 function getBusMinStopTimes(env = process.env) {
   const raw = env.GTFS_BUS_MIN_STOP_TIMES;
-  if (raw == null || raw === '') return DEFAULT_BUS_MIN_STOP_TIMES;
+  if (raw == null || raw === '') return null;
   const n = Number(raw);
   if (!Number.isInteger(n) || n <= 0) {
-    console.warn(`[gtfs-static] Invalid GTFS_BUS_MIN_STOP_TIMES=${JSON.stringify(raw)} — using ${DEFAULT_BUS_MIN_STOP_TIMES}`);
-    return DEFAULT_BUS_MIN_STOP_TIMES;
+    console.warn(`[gtfs-static] Invalid GTFS_BUS_MIN_STOP_TIMES=${JSON.stringify(raw)} — ignoring (relative rule applies)`);
+    return null;
   }
   return n;
+}
+
+/**
+ * Minimum stop_times a new version needs before activation:
+ *   override  — explicit minStopTimeCount (bus: GTFS_BUS_MIN_STOP_TIMES), used as-is
+ *   relative  — ≥ 50% of the mode's current active version (so a format change that shrinks
+ *               the feed somewhat can't block activation, but a truncated feed still fails)
+ *   floor     — no active version to compare with: bus 100000, rail 1 (= "has any stop_times")
+ *
+ * @param {string} mode
+ * @param {mongoose.Types.ObjectId} versionId  the version being validated (excluded from "active")
+ * @param {{ override?: number|null, ratio?: number, floor?: number }} [opts]
+ * @returns {Promise<{ min: number, rule: 'override'|'relative'|'floor', activeCount: number|null }>}
+ */
+async function resolveMinStopTimes(mode, versionId, opts = {}) {
+  if (opts.override != null) return { min: opts.override, rule: 'override', activeCount: null };
+  const ratio = opts.ratio ?? STOP_TIMES_MIN_RATIO;
+  const active = await GtfsVersion.findOne(
+    { mode, status: 'active', _id: { $ne: versionId } },
+    { _id: 1, 'meta.stopTimeCount': 1 },
+  ).sort({ loadedAt: -1 }).lean();
+  if (active) {
+    const activeCount = active.meta?.stopTimeCount
+      ?? await GtfsStopTime.countDocuments({ version: active._id });
+    if (activeCount > 0) return { min: Math.ceil(ratio * activeCount), rule: 'relative', activeCount };
+  }
+  return { min: opts.floor ?? STOP_TIMES_FLOOR[mode] ?? 1, rule: 'floor', activeCount: null };
+}
+
+function describeStopTimesRule({ rule, activeCount }, mode, ratio = STOP_TIMES_MIN_RATIO) {
+  if (rule === 'relative') return `relative: ${Math.round(ratio * 100)}% of active ${activeCount}`;
+  if (rule === 'override') return mode === 'bus' ? 'override: GTFS_BUS_MIN_STOP_TIMES / minStopTimeCount' : 'override: minStopTimeCount';
+  return 'floor: no active version';
 }
 
 /**
@@ -92,25 +131,39 @@ function computeActivateAt(feedDate) {
  * @param {string} [opts.mode]            'rail' or 'bus'
  * @param {number} [opts.minStations=95]  minimum number of distinct station codes required (rail only)
  * @param {number} [opts.minRoutes=100]   minimum bus routes (bus only); default 100
- * @param {number} [opts.minStopTimeCount] minimum bus stop_times (bus only); default GTFS_BUS_MIN_STOP_TIMES or 600000
+ * @param {number} [opts.minStopTimeCount] explicit stop_times minimum; bus default GTFS_BUS_MIN_STOP_TIMES,
+ *                                         else relative to the active version (see resolveMinStopTimes)
+ * @param {number} [opts.minStopTimeFloor] floor when there is no active version (tests)
  * @param {Date}   [opts.now]             injected clock (bus date checks)
  * @returns {Promise<{startsInFuture?: boolean}>}
  */
 async function validateBeforeActivation(versionId, opts = {}) {
   const mode = opts.mode || 'rail';
+  const override = opts.minStopTimeCount ?? (mode === 'bus' ? getBusMinStopTimes() : null);
+  const stopTimesRule = await resolveMinStopTimes(mode, versionId, { override, floor: opts.minStopTimeFloor });
+  const minStopTimeCount = stopTimesRule.min;
+
+  /** Logs which stop_times rule applied and returns an error string when it failed. */
+  const checkStopTimes = stopTimeCount => {
+    const ok = stopTimeCount >= minStopTimeCount;
+    console.log(`[gtfs-static] ${mode} stop_times check: ${stopTimeCount} ${ok ? '≥' : '<'} ${minStopTimeCount} `
+      + `(${describeStopTimesRule(stopTimesRule, mode)}) — ${ok ? 'ok' : 'FAIL'}`);
+    return ok ? null
+      : `only ${stopTimeCount} stop_times (threshold: ${minStopTimeCount}, ${describeStopTimesRule(stopTimesRule, mode)})`;
+  };
 
   if (mode === 'bus') {
     const minRoutes        = opts.minRoutes        ?? 100;
-    const minStopTimeCount = opts.minStopTimeCount ?? getBusMinStopTimes();
-    const [routeCount, stopTimeCount, serviceIds, tripCount] = await Promise.all([
+    const [routeCount, stopTimeCount, { serviceIds }, tripCount] = await Promise.all([
       GtfsRoute.countDocuments({ version: versionId }),
       GtfsStopTime.countDocuments({ version: versionId }),
-      GtfsCalendarDate.distinct('serviceId', { version: versionId, exceptionType: 1 }),
+      getServiceSummary(versionId),
       GtfsTrip.countDocuments({ version: versionId }),
     ]);
     const errors = [];
     if (routeCount < minRoutes)             errors.push(`only ${routeCount} routes (threshold: ${minRoutes})`);
-    if (stopTimeCount < minStopTimeCount)   errors.push(`only ${stopTimeCount} stop_times (threshold: ${minStopTimeCount})`);
+    const stopTimesError = checkStopTimes(stopTimeCount);
+    if (stopTimesError)                     errors.push(stopTimesError);
     if (serviceIds.length === 0)            errors.push('no active service IDs');
     if (tripCount === 0)                    errors.push('no trips');
     let startsInFuture = false;
@@ -129,15 +182,19 @@ async function validateBeforeActivation(versionId, opts = {}) {
 
   // Rail validation
   const minStations = opts.minStations ?? 95;
-  const [routeCount, stopTimeCount, serviceIds, stationCodes] = await Promise.all([
+  const [routeCount, stopTimeCount, { serviceIds }, stationCodes] = await Promise.all([
     GtfsRoute.countDocuments({ version: versionId }),
     GtfsStopTime.countDocuments({ version: versionId }),
-    GtfsCalendarDate.distinct('serviceId', { version: versionId, exceptionType: 1 }),
+    getServiceSummary(versionId),
     GtfsStop.distinct('wmataCode', { version: versionId, locationType: 1, wmataCode: { $ne: '' } }),
   ]);
   const errors = [];
   if (routeCount === 0)                    errors.push('no routes');
   if (stopTimeCount === 0)                 errors.push('no stop_times');
+  else {
+    const stopTimesError = checkStopTimes(stopTimeCount);
+    if (stopTimesError)                    errors.push(stopTimesError);
+  }
   if (serviceIds.length === 0)             errors.push('no active service IDs');
   if (stationCodes.length < minStations)   errors.push(`only ${stationCodes.length} stations mapped (threshold: ${minStations})`);
   if (errors.length) throw new Error(`[gtfs-static] Validation failed: ${errors.join(', ')}`);
@@ -289,10 +346,37 @@ async function cleanupPreviousVersions(mode = 'rail') {
  * @param {Buffer} [opts.zipBuffer]   pre-loaded zip bytes (for testing)
  * @param {boolean} [opts.force]      bypass hash-based skip; always reload
  * @param {number}  [opts.minStations] minimum station codes for validation (rail default 95)
+ * @param {number}  [opts.minStopTimeCount] explicit stop_times minimum (overrides the relative rule)
+ * @param {number}  [opts.minStopTimeFloor] stop_times floor when no active version exists
  * @param {Date}    [opts.now]        injected clock (defaults to the current time)
  * @returns {Promise<{skipped?: boolean, newVersionId?: string, pendingVersionId?: string, activateAt?: Date}>}
+ * @throws {Error} with code 'LOAD_IN_PROGRESS' if a load for the same mode is already running
  */
-async function loadGtfsStatic(opts = {}) {
+function loadGtfsStatic(opts = {}) {
+  const mode = opts.mode || 'rail';
+  if (loadsInFlight.has(mode)) {
+    const err = new Error(`[gtfs-static] A ${mode} load is already in progress`);
+    err.code = 'LOAD_IN_PROGRESS';
+    return Promise.reject(err);
+  }
+  const run = loadGtfsStaticUnguarded(opts).finally(() => loadsInFlight.delete(mode));
+  loadsInFlight.set(mode, run);
+  return run;
+}
+
+/**
+ * Modes with a load running in this process. Two concurrent loads of one mode would each
+ * create a version, and the loser's cleanup/activation would interleave with the winner's
+ * (seen 2026-12-21: two overlapping bus reloads left two 'previous' versions).
+ */
+const loadsInFlight = new Map();
+
+/** True while a load for `mode` is running in this process (reload endpoint returns 409). */
+function isLoadInProgress(mode = 'rail') {
+  return loadsInFlight.has(mode);
+}
+
+async function loadGtfsStaticUnguarded(opts = {}) {
   const now    = opts.now ?? new Date();
   const mode   = opts.mode || 'rail';
   const apiKey = opts.apiKey || process.env.WMATA_API_KEY;
@@ -338,6 +422,7 @@ async function loadGtfsStatic(opts = {}) {
 
   // --- Step 3: Insert new version doc ---
   const loadStartMs = Date.now();
+  const rss = startRssSampler();
   const dir = await unzipper.Open.buffer(buf);
   const feedInfoFile = dir.files.find(f => f.path === 'feed_info.txt');
   let feedDate = '';
@@ -366,10 +451,11 @@ async function loadGtfsStatic(opts = {}) {
     // --- Step 4: Parse and insert each file ---
     await loadRoutes(dir, versionId, mode);
     await loadStops(dir, versionId, mode);
+    await loadCalendar(dir, versionId, mode);
     await loadCalendarDates(dir, versionId);
-    await loadTrips(dir, versionId);
+    const tripRoutes = await loadTrips(dir, versionId);
     if (mode === 'bus') {
-      await loadBusStopTimes(dir, versionId);
+      await loadBusStopTimes(dir, versionId, tripRoutes);
     } else {
       await loadStopTimes(dir, versionId);
     }
@@ -380,15 +466,16 @@ async function loadGtfsStatic(opts = {}) {
       minStations:      opts.minStations,
       minRoutes:        opts.minRoutes,
       minStopTimeCount: opts.minStopTimeCount,
+      minStopTimeFloor: opts.minStopTimeFloor,
       feedDate,
       feedEndDate,
       now,
     });
     await computeAndStoreMeta(versionId, feedVersionStr, mode);
 
-    const durationSec = Math.round((Date.now() - loadStartMs) / 1000);
-    const peakRssMB = Math.round(process.memoryUsage().rss / 1024 / 1024);
-    console.log(`[gtfs-static] ${mode} load complete in ${durationSec}s, peak RSS ${peakRssMB} MB`);
+    const durationSec = ((Date.now() - loadStartMs) / 1000).toFixed(1);
+    const { peakMB, baselineMB } = rss.stop();
+    console.log(`[gtfs-static] ${mode} load complete in ${durationSec}s, peak RSS ${peakMB} MB (baseline ${baselineMB} MB)`);
 
     // --- Step 6 (future-dated bus feed): keep as pending until feed_start_date 00:00 ET ---
     if (startsInFuture) {
@@ -414,7 +501,28 @@ async function loadGtfsStatic(opts = {}) {
     // Leave as 'loading' so next startup cleans it up
     console.error(`[gtfs-static] ${mode} load failed:`, err.message);
     throw err;
+  } finally {
+    rss.stop();
   }
+}
+
+/**
+ * Track peak RSS while a load runs (sampled every 250 ms; a single end-of-load reading
+ * misses the peak). stop() is idempotent and returns MB figures.
+ */
+function startRssSampler(intervalMs = 250) {
+  const baseline = process.memoryUsage().rss;
+  let peak = baseline;
+  const sample = () => { peak = Math.max(peak, process.memoryUsage().rss); };
+  const timer = setInterval(sample, intervalMs);
+  timer.unref?.();
+  let stopped = false;
+  return {
+    stop() {
+      if (!stopped) { stopped = true; clearInterval(timer); sample(); }
+      return { peakMB: Math.round(peak / 1048576), baselineMB: Math.round(baseline / 1048576) };
+    },
+  };
 }
 
 async function loadRoutes(dir, versionId, mode = 'rail') {
@@ -451,6 +559,31 @@ async function loadStops(dir, versionId, mode = 'rail') {
   console.log(`[gtfs-static] Inserted ${docs.length} ${mode} stops`);
 }
 
+/**
+ * calendar.txt → GtfsCalendar (weekly pattern + date range). Optional per the GTFS spec:
+ * WMATA rail has none (service comes from calendar_dates alone); bus defines base service here.
+ */
+async function loadCalendar(dir, versionId, mode = 'rail') {
+  const file = dir.files.find(f => f.path === 'calendar.txt');
+  if (!file) {
+    console.log(`[gtfs-static] ${mode} calendar.txt not present — service from calendar_dates only`);
+    return 0;
+  }
+  const rows = await parseFile(file);
+  const flag = v => (v === '1' ? 1 : 0);
+  const docs = rows.map(r => ({
+    version: versionId,
+    serviceId: r.service_id,
+    mon: flag(r.monday), tue: flag(r.tuesday), wed: flag(r.wednesday), thu: flag(r.thursday),
+    fri: flag(r.friday), sat: flag(r.saturday), sun: flag(r.sunday),
+    startDate: r.start_date,
+    endDate: r.end_date,
+  }));
+  await batchInsert(GtfsCalendar, docs);
+  console.log(`[gtfs-static] Inserted ${docs.length} ${mode} calendar rows`);
+  return docs.length;
+}
+
 async function loadCalendarDates(dir, versionId) {
   const file = dir.files.find(f => f.path === 'calendar_dates.txt');
   if (!file) return;
@@ -480,6 +613,7 @@ async function loadTrips(dir, versionId) {
   }));
   await batchInsert(GtfsTrip, docs);
   console.log(`[gtfs-static] Inserted ${docs.length} trips`);
+  return new Map(docs.map(d => [d.tripId, d.routeId]));
 }
 
 async function loadStopTimes(dir, versionId) {
@@ -488,35 +622,82 @@ async function loadStopTimes(dir, versionId) {
   await streamInsertStopTimes(file, versionId, 'stop_times.txt');
 }
 
-/** Load bus stop times from timepoint_times.txt (pre-filtered to timepoints, ~8× smaller). */
-async function loadBusStopTimes(dir, versionId) {
+/**
+ * A stop_times row is a timepoint unless it says otherwise: GTFS treats an empty/missing
+ * `timepoint` as exact. WMATA always fills it with 0 or 1.
+ */
+const isTimepointRow = row => row.timepoint !== '0';
+
+/**
+ * Load bus stop times: stop_times.txt filtered to timepoints is the primary source (complete).
+ * WMATA's pre-filtered timepoint_times.txt has been missing rows (747 first-stop rows on D20 in
+ * the 2026-12-17 feed), so it is only a logged cross-check. Falls back to it if stop_times.txt
+ * is absent.
+ *
+ * @param {object} dir         unzipper directory
+ * @param {*}      versionId
+ * @param {Map<string,string>} [tripRoutes]  tripId → routeId, for the per-route cross-check
+ */
+async function loadBusStopTimes(dir, versionId, tripRoutes = new Map()) {
   const timepointFile = dir.files.find(f => f.path === 'timepoint_times.txt');
   const stopTimesFile = dir.files.find(f => f.path === 'stop_times.txt');
 
-  if (!timepointFile) {
-    // Fallback: filter stop_times.txt to timepoint=1 rows only
-    if (!stopTimesFile) {
-      console.warn('[gtfs-static] neither timepoint_times.txt nor stop_times.txt found');
-      return;
+  if (!stopTimesFile) {
+    if (!timepointFile) {
+      console.warn('[gtfs-static] neither stop_times.txt nor timepoint_times.txt found');
+      return 0;
     }
-    console.warn('[gtfs-static] timepoint_times.txt not found — filtering stop_times.txt to timepoint=1');
-    return streamInsertStopTimes(stopTimesFile, versionId, 'stop_times.txt (timepoint=1 filter)',
-      row => row.timepoint === '1');
+    console.warn('[gtfs-static] stop_times.txt not found — loading timepoint_times.txt (may be incomplete)');
+    return streamInsertStopTimes(timepointFile, versionId, 'timepoint_times.txt');
   }
 
-  // Primary path: load timepoint_times.txt
-  const timepointCount = await streamInsertStopTimes(timepointFile, versionId, 'timepoint_times.txt');
+  const primaryByTrip = new Map();
+  const count = await streamInsertStopTimes(stopTimesFile, versionId, 'stop_times.txt (timepoint filter)',
+    isTimepointRow, row => primaryByTrip.set(row.trip_id, (primaryByTrip.get(row.trip_id) ?? 0) + 1));
 
-  // Background: count stop_times.txt timepoint=1 rows for comparison (no insert)
-  if (stopTimesFile) {
-    countFilteredRows(stopTimesFile, row => row.timepoint === '1')
-      .then(n => {
-        const delta = n - timepointCount;
-        const summary = delta === 0 ? 'match' : `delta ${delta > 0 ? '+' : ''}${delta}`;
-        console.log(`[gtfs-static] timepoint check: timepoint_times.txt ${timepointCount} rows, stop_times.txt timepoint=1 ${n} rows — ${summary}`);
-      })
-      .catch(err => console.warn('[gtfs-static] stop_times.txt count check skipped:', err.message));
+  if (timepointFile) {
+    try {
+      const t0 = Date.now();
+      const crossByTrip = await countRowsByTrip(timepointFile);
+      console.log(`[gtfs-static] ${describeTimepointCrossCheck(primaryByTrip, crossByTrip, tripRoutes)} (${((Date.now() - t0) / 1000).toFixed(1)}s)`);
+    } catch (err) {
+      console.warn('[gtfs-static] timepoint_times.txt cross-check skipped:', err.message);
+    }
   }
+  return count;
+}
+
+/**
+ * Summarize stop_times.txt (timepoint filter) vs timepoint_times.txt row counts, overall and by
+ * route. Pure — exported for tests.
+ *
+ * @param {Map<string,number>} primaryByTrip  tripId → rows loaded from stop_times.txt
+ * @param {Map<string,number>} crossByTrip    tripId → rows in timepoint_times.txt
+ * @param {Map<string,string>} tripRoutes     tripId → routeId
+ * @param {number} [maxRoutes=10]
+ * @returns {string}
+ */
+function describeTimepointCrossCheck(primaryByTrip, crossByTrip, tripRoutes, maxRoutes = 10) {
+  const sum = m => [...m.values()].reduce((a, n) => a + n, 0);
+  const primary = sum(primaryByTrip);
+  const cross = sum(crossByTrip);
+  const byRoute = new Map();
+  for (const tripId of new Set([...primaryByTrip.keys(), ...crossByTrip.keys()])) {
+    const d = (primaryByTrip.get(tripId) ?? 0) - (crossByTrip.get(tripId) ?? 0);
+    if (d === 0) continue;
+    const route = tripRoutes.get(tripId) ?? '?';
+    byRoute.set(route, (byRoute.get(route) ?? 0) + d);
+  }
+  const sign = n => (n > 0 ? `+${n}` : `${n}`);
+  const delta = primary - cross;
+  let line = `timepoint cross-check: stop_times.txt ${primary}, timepoint_times.txt ${cross}, `
+    + (delta === 0 && byRoute.size === 0 ? 'match' : `delta ${sign(delta)}`);
+  if (byRoute.size) {
+    const routes = [...byRoute].sort((a, b) => Math.abs(b[1]) - Math.abs(a[1]) || a[0].localeCompare(b[0]));
+    const shown = routes.slice(0, maxRoutes).map(([r, d]) => `${r} ${sign(d)}`).join(', ');
+    line += `; routes differing (${routes.length}): ${shown}${routes.length > maxRoutes ? ', …' : ''}`;
+  }
+  return line;
 }
 
 /**
@@ -527,9 +708,10 @@ async function loadBusStopTimes(dir, versionId) {
  * @param {*}      versionId  Mongoose ObjectId
  * @param {string} label      display name for logging
  * @param {Function|null} [filterFn]  optional row-level predicate; rows failing it are skipped
+ * @param {Function|null} [onRow]     optional callback for each row that is inserted
  * @returns {Promise<number>} number of rows inserted
  */
-async function streamInsertStopTimes(file, versionId, label, filterFn = null) {
+async function streamInsertStopTimes(file, versionId, label, filterFn = null, onRow = null) {
   return new Promise((resolve, reject) => {
     const batch = [];
 
@@ -539,6 +721,7 @@ async function streamInsertStopTimes(file, versionId, label, filterFn = null) {
     const parser = csvParse({ columns: true, skip_empty_lines: true, trim: true });
     parser.on('data', row => {
       if (filterFn && !filterFn(row)) return;
+      if (onRow) onRow(row);
       batch.push({
         version: versionId,
         tripId: row.trip_id,
@@ -578,19 +761,18 @@ async function streamInsertStopTimes(file, versionId, label, filterFn = null) {
 }
 
 /**
- * Count rows in a CSV file entry matching an optional filter predicate.
- * Does not insert anything — used for cross-checking feed consistency.
+ * Count rows per trip_id in a stop_times-like CSV file entry. Streams; inserts nothing —
+ * used for cross-checking feed consistency.
  *
  * @param {object} fileEntry  unzipper file entry
- * @param {Function|null} [filterFn]
- * @returns {Promise<number>}
+ * @returns {Promise<Map<string, number>>}
  */
-function countFilteredRows(fileEntry, filterFn = null) {
+function countRowsByTrip(fileEntry) {
   return new Promise((resolve, reject) => {
-    let count = 0;
+    const counts = new Map();
     const parser = csvParse({ columns: true, skip_empty_lines: true, trim: true });
-    parser.on('data', row => { if (!filterFn || filterFn(row)) count++; });
-    parser.on('end', () => resolve(count));
+    parser.on('data', row => counts.set(row.trip_id, (counts.get(row.trip_id) ?? 0) + 1));
+    parser.on('end', () => resolve(counts));
     parser.on('error', reject);
     fileEntry.stream().pipe(parser);
   });
@@ -601,11 +783,8 @@ async function computeAndStoreMeta(versionId, feedVersionStr, mode = 'rail') {
   const queries = [
     GtfsRoute.countDocuments({ version: versionId }),
     GtfsStopTime.countDocuments({ version: versionId }),
-    GtfsCalendarDate.distinct('serviceId', { version: versionId, exceptionType: 1 }),
-    GtfsCalendarDate.aggregate([
-      { $match: { version: versionId, exceptionType: 1 } },
-      { $group: { _id: null, start: { $min: '$date' }, end: { $max: '$date' } } },
-    ]),
+    // calendar.txt ∪ calendar_dates additions — same source as validation and service lookups
+    getServiceSummary(versionId),
   ];
 
   // Rail-only: count distinct mapped station codes
@@ -614,10 +793,10 @@ async function computeAndStoreMeta(versionId, feedVersionStr, mode = 'rail') {
   }
 
   const results = await Promise.all(queries);
-  const [routeCount, stopTimeCount, serviceIds, dateAgg] = results;
-  const stationCodes = mode === 'rail' ? results[4] : [];
+  const [routeCount, stopTimeCount, { serviceIds, start, end }] = results;
+  const stationCodes = mode === 'rail' ? results[3] : [];
 
-  const dateRange = dateAgg[0] || { start: '', end: '' };
+  const dateRange = { start, end };
 
   await GtfsVersion.updateOne({ _id: versionId }, {
     $set: {
@@ -641,17 +820,23 @@ async function deleteVersionData(versionId) {
   await GtfsTrip.deleteMany({ version: versionId });
   await GtfsStop.deleteMany({ version: versionId });
   await GtfsCalendarDate.deleteMany({ version: versionId });
+  await GtfsCalendar.deleteMany({ version: versionId });
   await GtfsRoute.deleteMany({ version: versionId });
 }
 
 module.exports = {
   loadGtfsStatic,
+  isLoadInProgress,
   deriveWmataCode,
   ROUTE_TO_LINE,
   computeAndStoreMeta,
   cleanupPreviousVersions,
   activatePendingIfDue,
   getBusMinStopTimes,
+  resolveMinStopTimes,
+  describeTimepointCrossCheck,
   computeActivateAt,
-  DEFAULT_BUS_MIN_STOP_TIMES,
+  deleteVersionData,
+  STOP_TIMES_MIN_RATIO,
+  STOP_TIMES_FLOOR,
 };
